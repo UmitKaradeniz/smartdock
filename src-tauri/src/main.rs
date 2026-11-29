@@ -638,19 +638,69 @@ fn recycle_bin(empty: bool) -> Value {
         json!({"items": q.i64NumItems, "bytes": q.i64Size})
     }
 }
+/// Explorer holds Run-key entries back until the desktop goes idle (often a minute or more), so
+/// the dock starts from a logon task for this user instead: no delay, normal priority, no time
+/// limit. The Run key stays only as a fallback when the task can't be registered.
 #[tauri::command]
 fn autostart(enable: bool) {
+    // schtasks blocks for ~100 ms and sync commands run on the main thread
+    std::thread::spawn(move || autostart_apply(enable));
+}
+fn autostart_apply(enable: bool) {
+    use std::os::windows::process::CommandExt;
     use windows::Win32::System::Registry::*;
+    const TASK: &str = "smartdock";
+    let run = |args: &[&str]| {
+        std::process::Command::new("schtasks").args(args).creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success())
+    };
     let exe = std::env::current_exe().unwrap_or_default().to_string_lossy().to_string();
     let key = HSTRING::from("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    unsafe {
-        if enable {
+    let set_run = |on: bool| unsafe {
+        if on {
             let v: Vec<u16> = format!("\"{}\"", exe).encode_utf16().chain([0]).collect();
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from("smartdock"), REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32);
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from("smartdock"));
         }
+    };
+    if !enable {
+        let _ = run(&["/Delete", "/F", "/TN", TASK]);
+        set_run(false);
+        return;
     }
+    // a logon trigger bound to this user (not "any user") needs no elevation
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+        (_, Ok(u)) => u,
+        _ => return set_run(true),
+    };
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{u}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{u}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{e}</Command></Exec></Actions>
+</Task>"#,
+        u = esc(&user),
+        e = esc(&exe)
+    );
+    let Some(dir) = DATA.get() else { return set_run(true) };
+    let path = dir.join("autostart.xml");
+    let bytes: Vec<u8> = [0xFF, 0xFE].into_iter().chain(xml.encode_utf16().flat_map(|c| c.to_le_bytes())).collect();
+    let ok = std::fs::write(&path, bytes).is_ok() && run(&["/Create", "/F", "/TN", TASK, "/XML", &path.to_string_lossy()]);
+    let _ = std::fs::remove_file(&path);
+    // both entries would start it twice; single-instance would cope, but one is enough
+    set_run(!ok);
 }
 #[tauri::command]
 fn lock_pc() {
