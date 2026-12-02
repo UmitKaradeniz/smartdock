@@ -40,21 +40,22 @@ async function check(manual = false) {
       ? { tag: j.tag_name, url: j.html_url, notes: notesOf(j.body), asset: a ? { url: a.browser_download_url, size: a.size } : null }
       : null;
     bus.emit('update', update.latest);
-    if (update.latest && (manual || update.latest.tag !== had)) showCard('new');
+    if (update.latest && (manual || update.latest.tag !== had)) showCard('new', null, manual);
     else if (manual && !update.latest) toast(`${$t('Güncelsin (v')}${update.current})`);
   } catch (e) {
     if (manual) toast($t('Güncelleme denetlenemedi'), 'err');
   }
 }
 export const checkUpdate = () => check(true);
-export const openUpdate = () => update.latest && showCard('new');
+export const openUpdate = () => update.latest && showCard('new', null, true);
 
 // ---------- the card ----------
 let installing = false;
-function showCard(kind, notes) {
+function showCard(kind, notes, asked = false) {
   // never on top of something the user is doing: try again a little later
+  // (unless the user asked for it, e.g. from the settings panel: then it replaces that panel)
   if (isOpen('update')) return;
-  if (isOpen()) return setTimeout(() => showCard(kind, notes), 5 * 60e3);
+  if (isOpen() && !asked) return setTimeout(() => showCard(kind, notes), 5 * 60e3);
   const l = update.latest;
   if (kind === 'new' && !l) return;
   const items = kind === 'new' ? l.notes : notes;
