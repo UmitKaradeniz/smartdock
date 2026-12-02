@@ -2,7 +2,7 @@
 // offers it in a small card that closes with ×; nothing installs unless the user says so.
 // "Update now" downloads the release installer and runs it passively (progress bar only,
 // settings kept), and the dock comes back on its own. After an update, the card shows what's new.
-import { invoke, listen, cfg, set, bus, toast, esc } from './core.js';
+import { invoke, listen, cfg, set, bus, toast, esc, h } from './core.js';
 import { $t } from './i18n.js';
 import { icon } from './icons.js';
 import { openPanel, isOpen } from './panels.js';
@@ -24,7 +24,7 @@ function notesOf(body) {
   const lines = String(body || '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/full changelog/i.test(l));
   let out = lines.filter((l) => /^[-*•]\s+/.test(l)).map((l) => clean(l.replace(/^[-*•]\s+/, '')));
   if (!out.length) out = lines.filter((l) => !l.startsWith('#')).map(clean);
-  return out.filter(Boolean).slice(0, 5);
+  return out.filter(Boolean).slice(0, 8);
 }
 const gh = (path) => fetch(`https://api.github.com/repos/${REPO}/${path}`, { headers: { Accept: 'application/vnd.github+json' } }).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); });
 
@@ -58,13 +58,20 @@ function showCard(kind, notes) {
   const l = update.latest;
   if (kind === 'new' && !l) return;
   const items = kind === 'new' ? l.notes : notes;
-  const H = 150 + (items.length ? 30 + items.length * 22 : 0);
-  openPanel('update', null, { w: 340, h: H, cls: 'flat upd' }, (root, close) => {
-    const title = kind === 'new' ? $t('Yeni sürüm hazır') : $t('smartdock güncellendi');
-    const sub = kind === 'new' ? `${l.tag} · ${$t('şu an')} v${update.current}` : `v${update.current}`;
-    root.innerHTML = `<div class="ph-head"><span class="upd-ic">${icon(kind === 'new' ? 'bolt' : 'check', 16)}</span><div class="stack grow"><div class="title">${esc(title)}</div><span class="sub faint">${esc(sub)}</span></div><button class="ibtn x" title="${$t('Kapat')}">${icon('close', 15)}</button></div>
-      <div class="ph-body">${items.length ? `<div class="sect-h">${$t('Yenilikler')}</div><ul class="upd-notes">${items.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}</div>
+  const title = kind === 'new' ? $t('Yeni sürüm hazır') : $t('smartdock güncellendi');
+  const sub = kind === 'new' ? `${l.tag} · ${$t('şu an')} v${update.current}` : `v${update.current}`;
+  const html = `<div class="ph-head"><span class="upd-ic">${icon(kind === 'new' ? 'bolt' : 'check', 16)}</span><div class="stack grow"><div class="title">${esc(title)}</div><span class="sub faint">${esc(sub)}</span></div><button class="ibtn x" title="${$t('Kapat')}">${icon('close', 15)}</button></div>
+      <div class="ph-body fill">${items.length ? `<div class="sect-h">${$t('Yenilikler')}</div><ul class="upd-notes">${items.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}</div>
       <div class="pft">${kind === 'new' ? `<button class="tbtn quiet later">${$t('Sonra')}</button><button class="tbtn quiet notes">${$t('Sürüm notları')}</button><div class="grow"></div><button class="btn pri go">${$t('Şimdi güncelle')}</button>` : `<button class="tbtn quiet notes">${$t('Sürüm notları')}</button><div class="grow"></div><button class="btn pri ok">${$t('Tamam')}</button>`}</div>`;
+  // notes wrap to two or three lines: measure the real card instead of guessing its height
+  const probe = h('div', { class: 'panel flat upd', style: { width: '340px', height: 'auto', position: 'fixed', left: '-9999px', top: '0', visibility: 'hidden' }, html });
+  document.body.append(probe);
+  // the notes area is a flex item that shrinks below its content: sum the parts' own heights
+  const [hd, bd, ft] = probe.children;
+  const H = Math.min(Math.ceil(hd.getBoundingClientRect().height + bd.scrollHeight + ft.getBoundingClientRect().height) + 8, 460);
+  probe.remove();
+  openPanel('update', null, { w: 340, h: H, cls: 'flat upd' }, (root, close) => {
+    root.innerHTML = html;
     root.querySelector('.x').onclick = close;
     root.querySelector('.later')?.addEventListener('click', close);
     root.querySelector('.ok')?.addEventListener('click', close);
