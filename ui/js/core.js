@@ -29,6 +29,7 @@ export const DEFAULTS = {
   theme: 'midnight',
   accent: '#4f8cff',
   size: 'M',
+  hScale: 100, // fine dock height on top of size, in % (80..120)
   radius: 50,
   position: 'bottom',
   clock24: true,

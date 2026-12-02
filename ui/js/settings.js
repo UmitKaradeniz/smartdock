@@ -166,7 +166,7 @@ const preview = (redraw) => {
 };
 
 // ---------- profiles: a saved look, applied in one click ----------
-const PROFILE_KEYS = ['theme', 'accent', 'size', 'radius', 'bar', 'position', 'autoHide', 'magnify', 'magLevel', 'magSpeed', 'liveGlass'];
+const PROFILE_KEYS = ['theme', 'accent', 'size', 'hScale', 'radius', 'bar', 'position', 'autoHide', 'magnify', 'magLevel', 'magSpeed', 'liveGlass'];
 const isCurrent = (p) => PROFILE_KEYS.every((k) => p.v[k] === undefined || p.v[k] === cfg[k]);
 const profiles = (redraw) => {
   const list = cfg.profiles || [];
@@ -239,6 +239,7 @@ const PAGES = {
           card($t('Biçim'),
             row($t('Dock şekli'), seg('bar', [[false, $t('Yüzen')], [true, $t('Görev çubuğu')]]), cfg.bar ? $t('Ekran kenarına yaslanır ve tam genişlikte durur.') : $t('Ekran kenarından hafif yukarıda, ortada durur.')),
             row($t('Boyut'), seg('size', [['S', $t('Küçük')], ['M', $t('Orta')], ['L', $t('Büyük')]])),
+            row($t('Yükseklik'), rng('hScale', 80, 120, 2), $t('Seçili boyutu ince ayarlar; ekranı kaplayan pencereler dock’un üstünde biter.')),
             !cfg.bar && row($t('Köşe yuvarlaklığı'), rng('radius', 0, 100, 1, () => pvRadius(pv)))),
           card($t('Profiller'), h('div', { class: 'srow wide' }, profiles(redraw))),
         ]),
@@ -380,10 +381,10 @@ const PAGES = {
   about() {
     // updates: GitHub releases, opened in the browser; nothing installs by itself
     const l = update.latest;
-    const btn = l ? h('button', { class: 'btn pri', onclick: openUpdate }, $t('İndir')) : h('button', { class: 'btn', onclick: () => checkUpdate() }, $t('Denetle'));
+    const btn = l ? h('button', { class: 'btn pri', onclick: openUpdate }, $t('Güncelle')) : h('button', { class: 'btn', onclick: () => checkUpdate() }, $t('Denetle'));
     return [cols(
       card($t('Güncelleme'),
-        row(l ? `${$t('Yeni sürüm')}: ${l.tag}` : `${$t('Sürüm')} ${update.current ? 'v' + update.current : ''}`, btn, l ? $t('İndirip kurulum dosyasını çalıştır; ayarların korunur.') : $t('Yeni sürümler GitHub’dan denetlenir.')),
+        row(l ? `${$t('Yeni sürüm')}: ${l.tag}` : `${$t('Sürüm')} ${update.current ? 'v' + update.current : ''}`, btn, l ? $t('Tek tıkla indirilir ve kurulur; ayarların korunur.') : $t('Yeni sürümler GitHub’dan denetlenir.')),
         row($t('Otomatik denetle'), sw('updateCheck'))),
       card($t('Gizlilik'), h('p', { class: 'sintro' }, $t('Senin dock\'un. Hesap yok, sunucu yok, telemetri yok.'))),
     )];
@@ -521,7 +522,7 @@ export function openSettings(tab = 'look') {
       const l = update.latest;
       upd.classList.toggle('new', !!l);
       upd.title = l ? $t('İndir') : $t('Denetle');
-      upd.innerHTML = `${tile('update', true)}<span class="supd-t"><b>${l ? esc($t('Yeni sürüm')) : 'smartdock'}</b><small>${esc(l ? `${l.tag} · ${$t('İndir')}` : checking ? $t('Denetleniyor…') : `${update.current ? 'v' + update.current + ' · ' : ''}${$t('Denetle')}`)}</small></span>`;
+      upd.innerHTML = `${tile('update', true)}<span class="supd-t"><b>${l ? esc($t('Yeni sürüm')) : 'smartdock'}</b><small>${esc(l ? `${l.tag} · ${$t('Güncelle')}` : checking ? $t('Denetleniyor…') : `${update.current ? 'v' + update.current + ' · ' : ''}${$t('Denetle')}`)}</small></span>`;
     };
     upd.onclick = () => {
       blip();

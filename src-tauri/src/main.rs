@@ -746,6 +746,54 @@ fn quit(app: AppHandle) {
     app.exit(0)
 }
 
+/// Downloads the release installer (only this project's GitHub release assets) with progress
+/// events, then runs it passively (/P: progress bar only, /UPDATE: keep settings and shortcuts,
+/// /R: start the new dock) and exits so the installer finds nothing running.
+#[tauri::command]
+async fn update_install(app: AppHandle, url: String, size: u64) -> Result<(), String> {
+    const PREFIX: &str = "https://github.com/UmitKaradeniz/smartdock/releases/download/";
+    let name = url.rsplit('/').next().unwrap_or("").to_string();
+    if !url.starts_with(PREFIX) || !name.ends_with("-setup.exe") || name.contains("..") {
+        return Err("bad url".into());
+    }
+    let dir = std::env::temp_dir().join("smartdock-update");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(&name);
+    let a = app.clone();
+    let p = path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        use std::io::{Read, Write};
+        let r = ureq::get(&url).timeout(std::time::Duration::from_secs(300)).call().map_err(|e| e.to_string())?;
+        let mut rd = r.into_reader();
+        let mut f = std::fs::File::create(&p).map_err(|e| e.to_string())?;
+        let (mut got, mut last, mut buf) = (0u64, 0u64, vec![0u8; 64 * 1024]);
+        loop {
+            let n = rd.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            got += n as u64;
+            let pct = if size > 0 { got * 100 / size } else { 0 };
+            if pct != last {
+                last = pct;
+                let _ = a.emit("update-progress", pct.min(100));
+            }
+        }
+        // a cut-off download must never be started
+        if size > 0 && got != size {
+            return Err("incomplete download".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    std::process::Command::new(&path).args(["/P", "/R", "/UPDATE"]).spawn().map_err(|e| e.to_string())?;
+    app.exit(0);
+    Ok(())
+}
+
 // ---------------- custom protocol: sd://icon, thumb, art, wall ----------------
 fn decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -1228,7 +1276,7 @@ fn main() {
             get_windows, activate_window, close_window, kill_pid, jump_list, set_all_desktops, list_apps, launch, open_path, reveal, open_url,
             press_start, monitors, toggle_desktop, tray_list, tray_click, qs_get, qs_set, bt_devices, wifi_list, wifi_connect, wifi_disconnect, wifi_forget, bt_connect, bt_scan, bt_pair, bt_unpair, audio_outputs, audio_output_set, audio_apps, audio_app_set, gpu_stats, storage_info, storage_scan, temps, lhm_start, set_geometry, set_hit, pass_click, set_autohide, set_taskbar, get_stats, get_top, media_get, media_cmd, radios_get, radio_set, volume_get,
             volume_set, screen_time, find_files, claude_usage, claude_cli_usage, claude_link_get, claude_link_set, codex_usage, antigravity_usage, http_text, load_config, save_config, notif_get,
-            wallpaper_info, recycle_bin, autostart, lock_pc, set_live_glass, memory_low, set_hotkey, quit
+            wallpaper_info, recycle_bin, autostart, lock_pc, set_live_glass, memory_low, set_hotkey, quit, update_install
         ])
         .build(tauri::generate_context!())
         .expect("tauri build");

@@ -41,8 +41,8 @@ export function initData() {
     // LibreHardwareMonitor gives the real CPU package; ACPI zones are only a board estimate
     const hot = r.cpu ?? (zones.length ? Math.max(...zones.map((z) => z.c)) : null);
     if (hot != null) { tHist.push(hot); if (tHist.length > 120) tHist.shift(); }
-    // GPU core: only LibreHardwareMonitor reports it
-    const gpu = zones.find((z) => z.name === 'Ekran kartı')?.c ?? null;
+    // GPU core: LibreHardwareMonitor's sensor, else Windows' own adapter reading (Task Manager's)
+    const gpu = zones.find((z) => z.name === 'Ekran kartı')?.c ?? r.gpu ?? null;
     return { zones, hot, gpu, hist: tHist.slice(), source: r.source, lhm: r.lhm };
   }, 5000);
   defineService('recycle', () => invoke('recycle_bin', { empty: false }), 30000);

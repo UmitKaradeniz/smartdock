@@ -508,7 +508,7 @@ function wheelVolume(el, draw) {
     wheelT = setTimeout(() => { wheelLvl = null; invoke('volume_set', { level: lvl, muted: false }).then(() => refresh('volume')); }, 40);
   }, { passive: false });
 }
-const TOGGLES = [['wifi', $t('Wi-Fi')], ['bt', $t('Bluetooth')], ['vol', $t('Ses')], ['hs', $t('Mobil hotspot')], ['tray', $t('Arka plan uygulamaları')], ['qs', $t('Tüm hızlı ayarlar')]];
+const TOGGLES = [['wifi', $t('Wi-Fi')], ['bt', $t('Bluetooth')], ['vol', $t('Ses')], ['bat', $t('Pil')], ['hs', $t('Mobil hotspot')], ['tray', $t('Arka plan uygulamaları')], ['qs', $t('Tüm hızlı ayarlar')]];
 // System tray flyout: the apps Windows shows under the taskbar's "^" (taskbar is hidden here).
 let trayRefresh = null;
 listen('tray', () => { clearTimeout(trayRefresh?.t); if (trayRefresh) trayRefresh.t = setTimeout(trayRefresh.fn, 150); });
@@ -530,21 +530,29 @@ async function openTray(anchor) {
     return () => { clearTimeout(trayRefresh?.t); trayRefresh = null; };
   });
 }
+// Battery cell drawn to the charge level; a bolt cut through it while on mains.
+function batGlyph(p, plug) {
+  const w = Math.max(1.5, Math.round(13 * Math.min(100, p) / 10) / 10);
+  return `<svg class="bglyph" viewBox="0 0 20 11" width="20" height="11"><rect x=".75" y=".75" width="16" height="9.5" rx="2.6" class="bshell"/><rect x="17.6" y="3.6" width="1.7" height="3.8" rx=".8" class="bnub"/><rect x="2.3" y="2.3" width="${w}" height="6.4" rx="1.3" class="bfill"/>` +
+    (plug ? `<path d="M9.9 1.2 6.3 6h2.6l-1 3.8L11.6 5H9z" class="bbolt"/>` : '') + '</svg>';
+}
 def('toggles', $t('Hızlı Ayarlar'), 'sys', 'wifi', $t('Wi-Fi, Bluetooth, ses ve hotspot tek dokunuşla. Sağ tık: göster/gizle.'), (el) => {
   el.classList.add('w-toggles');
-  el.innerHTML = `<button class="tg wifi" title="${$t('Wi-Fi')}">${icon('wifi', 15)}</button><button class="tg bt" title="${$t('Bluetooth')}">${icon('bt', 15)}</button><button class="tg vol" title="${$t('Ses · tekerlekle ayarla')}">${icon('vol', 15)}</button><button class="tg hs" title="${$t('Mobil hotspot')}">${icon('hotspot', 15)}</button><button class="tg tray" title="${$t('Arka plan uygulamaları')}">${icon('chevu', 15)}</button><button class="tg qsb" title="${$t('Tüm hızlı ayarlar')}">${icon('grid', 15)}</button>`;
-  const [wf, bt, vl, hs, tr, qb] = el.querySelectorAll('.tg');
-  const btn = { wifi: wf, bt, vol: vl, hs, tray: tr, qs: qb };
+  el.innerHTML = `<button class="tg wifi" title="${$t('Wi-Fi')}">${icon('wifi', 15)}</button><button class="tg bt" title="${$t('Bluetooth')}">${icon('bt', 15)}</button><button class="tg vol" title="${$t('Ses · tekerlekle ayarla')}">${icon('vol', 15)}</button><button class="tg bat" title="${$t('Pil')}"></button><button class="tg hs" title="${$t('Mobil hotspot')}">${icon('hotspot', 15)}</button><button class="tg tray" title="${$t('Arka plan uygulamaları')}">${icon('chevu', 15)}</button><button class="tg qsb" title="${$t('Tüm hızlı ayarlar')}">${icon('grid', 15)}</button>`;
+  const [wf, bt, vl, bat, hs, tr, qb] = el.querySelectorAll('.tg');
+  const btn = { wifi: wf, bt, vol: vl, bat, hs, tray: tr, qs: qb };
   tr.onclick = () => openTray(tr);
   qb.onclick = () => openQuick(qb);
   // one-time: existing setups get the new tray button (in the old hotspot spot if it was removed)
   if (cfg.toggles?.length && !cfg._trayOnce) { set('toggles', [...cfg.toggles.filter((k) => k !== 'tray'), 'tray']); set('_trayOnce', true); }
+  // one-time: the battery button joins right after the volume (it hides itself without a battery)
+  if (cfg.toggles?.length && !cfg._batOnce) { const t = cfg.toggles.filter((k) => k !== 'bat'), i = t.indexOf('vol'); t.splice(i < 0 ? t.length : i + 1, 0, 'bat'); set('toggles', t); set('_batOnce', true); }
   if (cfg.toggles?.length && !cfg._qsOnce) { set('toggles', [...cfg.toggles.filter((k) => k !== 'qs'), 'qs']); set('_qsOnce', true); }
-  let radios = {};
+  let radios = {}, hasBat = false;
   const shown = () => {
     const want = cfg.toggles?.length ? cfg.toggles : TOGGLES.map(([k]) => k);
     for (const [k, b] of Object.entries(btn)) {
-      const off = !want.includes(k) || (k === 'wifi' && radios.wifi == null) || (k === 'bt' && radios.bluetooth == null);
+      const off = !want.includes(k) || (k === 'wifi' && radios.wifi == null) || (k === 'bt' && radios.bluetooth == null) || (k === 'bat' && !hasBat);
       b.style.display = off ? 'none' : '';
     }
   };
@@ -596,9 +604,26 @@ def('toggles', $t('Hızlı Ayarlar'), 'sys', 'wifi', $t('Wi-Fi, Bluetooth, ses v
     shown();
   });
   const b = use('volume', (v) => { if (v && wheelLvl == null) drawVol(v); });
+  // battery: a drawn cell that fills with the charge, a bolt while plugged in, the percent beside it
+  bat.onclick = () => { blip(); invoke('open_url', { url: 'ms-settings:batterysaver' }); };
+  let batKey = '';
+  const d = use('stats', (s) => {
+    if (!s) return;
+    const had = hasBat;
+    hasBat = s.battery != null;
+    if (had !== hasBat) shown();
+    if (!hasBat) return;
+    const p = s.battery, plug = !!s.charging, key = `${p}|${plug}`;
+    if (key === batKey) return;
+    batKey = key;
+    const st = plug ? (p >= 100 ? 'full' : 'chg') : p <= 10 ? 'crit' : p <= 20 ? 'low' : 'ok';
+    bat.dataset.st = st;
+    bat.innerHTML = batGlyph(p, plug) + `<b class="bnum">${p}%</b>`;
+    bat.title = `${$t('Pil')} %${p} · ${plug ? (p >= 100 ? $t('dolu, prizde') : $t('şarj oluyor')) : $t('pilde')}`;
+  });
   const c = bus.on('cfg:toggles', shown);
   shown();
-  return () => { a(); b(); c(); };
+  return () => { a(); b(); c(); d(); };
 });
 async function openVolume(anchor) {
   let d = null;
@@ -1093,7 +1118,8 @@ function openTemp(anchor) {
       root.querySelector('.c').innerHTML = t.hot == null ? '–' : `${Math.round(t.hot)}<small>°C</small>`;
       const tag = root.querySelector('.st'); tag.textContent = t.hot == null ? $t('Sensör yok') : lbl; tag.className = `st ${cls === 'mut' ? 'faint' : cls}`;
       root.querySelector('.tchart').innerHTML = t.hot == null ? `<div class="empty"><b>${$t('Bu bilgisayar ısı sensörü paylaşmıyor')}</b><span class="sub">${$t('Masaüstü anakartları çoğu zaman Windows’a ısı bölgesi açmaz.')}</span></div>` : curve(t.hist);
-      root.querySelector('.sens').innerHTML = t.zones.map((z, i) => kv(real ? esc($t(z.name)) : `${$t('Bölge')} ${i + 1}`, `${Math.round(z.c)}°`, z.c >= 60 ? tState(z.c)[1] : '')).join('') || kv($t('Sensör yok'), '–');
+      const gpuRow = t.gpu != null && !t.zones.some((z) => z.name === 'Ekran kartı') ? kv($t('Ekran kartı'), `${Math.round(t.gpu)}°`, t.gpu >= 60 ? tState(t.gpu)[1] : '') : '';
+      root.querySelector('.sens').innerHTML = (t.zones.map((z, i) => kv(real ? esc($t(z.name)) : `${$t('Bölge')} ${i + 1}`, `${Math.round(z.c)}°`, z.c >= 60 ? tState(z.c)[1] : '')).join('') + gpuRow) || kv($t('Sensör yok'), '–');
     });
     const b = use('stats', (s) => {
       if (!s) return;

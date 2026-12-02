@@ -162,3 +162,45 @@ pub fn stats() -> Value {
         })
     }
 }
+
+/// GPU temperature in °C the way Task Manager reads it: the WDDM 2.4+ adapter performance data
+/// (D3DKMT, no admin, any vendor: AMD, NVIDIA, Intel Arc). The discrete card wins over the
+/// integrated one; a card that reports 0 is powered down (hybrid laptops) or shares no sensor.
+pub fn temp() -> Option<f64> {
+    use windows::Wdk::Graphics::Direct3D::*;
+    unsafe {
+        let f: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut best: Option<(u64, f64)> = None; // dedicated memory, °C
+        let mut i = 0;
+        while let Ok(a) = f.EnumAdapters1(i) {
+            i += 1;
+            let Ok(d) = a.GetDesc1() else { continue };
+            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let mut o = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: d.AdapterLuid, hAdapter: 0 };
+            if D3DKMTOpenAdapterFromLuid(&mut o).is_err() {
+                continue;
+            }
+            let mut pd = D3DKMT_ADAPTER_PERFDATA::default();
+            let mut q = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: o.hAdapter,
+                Type: KMTQAITYPE_ADAPTERPERFDATA,
+                pPrivateDriverData: &mut pd as *mut _ as *mut _,
+                PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTER_PERFDATA>() as u32,
+            };
+            let ok = D3DKMTQueryAdapterInfo(&mut q).is_ok();
+            let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: o.hAdapter });
+            // tenths of a degree; anything past 150 °C is a driver filling the field with junk
+            let c = pd.Temperature as f64 / 10.0;
+            if !ok || c <= 0.0 || c > 150.0 {
+                continue;
+            }
+            let ded = d.DedicatedVideoMemory as u64;
+            if best.map_or(true, |b| ded > b.0) {
+                best = Some((ded, (c * 10.0).round() / 10.0));
+            }
+        }
+        best.map(|b| b.1)
+    }
+}

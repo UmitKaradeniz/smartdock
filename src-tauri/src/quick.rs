@@ -326,10 +326,15 @@ pub static LHM_STATE: Mutex<Option<(std::time::Instant, bool, bool)>> = Mutex::n
 
 /// Real sensors from LibreHardwareMonitor when it runs; ACPI thermal zones otherwise.
 pub fn temps() -> Value {
-    if let Some(v) = lhm() {
+    if let Some(mut v) = lhm() {
+        // LHM without a GPU sensor (or its GPU plugin off): Windows' own reading fills in
+        if !v["zones"].as_array().is_some_and(|z| z.iter().any(|x| x["name"] == "Ekran kartı")) {
+            v["gpu"] = json!(crate::gpu::temp());
+        }
         return v;
     }
     let z = acpi_temps();
+    let gpu = crate::gpu::temp();
     // the folder scan and the schtasks child process ran on every 5 s poll; a minute is enough
     // (lhm_setup clears this so its result shows at once)
     let (lhm, task) = {
@@ -343,5 +348,5 @@ pub fn temps() -> Value {
             }
         }
     };
-    json!({"source": "acpi", "lhm": lhm, "task": task, "cpu": Value::Null, "zones": z})
+    json!({"source": "acpi", "lhm": lhm, "task": task, "cpu": Value::Null, "gpu": gpu, "zones": z})
 }

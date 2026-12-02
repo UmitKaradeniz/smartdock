@@ -21,6 +21,8 @@ jobs:
       HAS_WINGET: ${{ secrets.WINGET_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the previous tag, for the release notes
 
       - uses: actions/setup-node@v4
         with:
@@ -77,12 +79,28 @@ jobs:
           if [ -d signed ]; then cp signed/*.exe publish/; else cp out/*.exe publish/; fi
           ls -la publish
 
+      # The dock shows these bullets in its "What's new" card: the tag's section of CHANGELOG.md
+      # ("## 0.2.5" or "## v0.2.5") when there is one, else the commit subjects since the last tag.
+      - name: Release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          if [ -f CHANGELOG.md ]; then
+            awk -v v="$v" '/^## /{f=($2==v||$2=="v"v);next} f' CHANGELOG.md > notes.md
+          fi
+          if [ ! -s notes.md ]; then
+            prev=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+            git log --no-merges --pretty='- %s' ${prev:+$prev..}"$GITHUB_REF_NAME" | grep -v -E '^- ([0-9]+\.){2}[0-9]+$' > notes.md || true
+          fi
+          cat notes.md
+
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: publish/*.exe
-          generate_release_notes: true
+          body_path: notes.md
 
       # opens a pull request on microsoft/winget-pkgs for the new version
       - name: Update winget package

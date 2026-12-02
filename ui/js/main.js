@@ -59,15 +59,20 @@ function applyLook() {
   const r = document.documentElement.style;
   mounted.forEach((m) => (m.el.style.minWidth = ''));
   r.setProperty('--accent', cfg.accent);
-  const dh = { S: 48, M: 56, L: 66 }[cfg.size];
+  // fine height: the S/M/L step scaled by cfg.hScale %, tiles and icons in proportion
+  const k = (cfg.hScale || 100) / 100, base = SIZE_PX[cfg.size];
+  const dh = Math.round(base[0] * k);
+  if (k === 1) for (const v of ['--dock-h', '--tile-h', '--icon']) b.style.removeProperty(v);
+  else base.forEach((px, i) => b.style.setProperty(['--dock-h', '--tile-h', '--icon'][i], Math.round(px * k) + 'px'));
   r.setProperty('--radius', Math.round((dh / 2) * (cfg.radius / 100)) + 'px');
   requestAnimationFrame(() => { updateGlass(dock); relayout(); });
 }
 
 // ---------- geometry ----------
 let geoKey = '', glassKey = '', geoBusy = Promise.resolve();
-function dockH() { return { S: 48, M: 56, L: 66 }[cfg.size]; }
-const WIN_H = 66 + 8 + 10 + 520 + 40; // largest dock + gaps + tallest panel + shadow
+const SIZE_PX = { S: [48, 38, 30], M: [56, 44, 36], L: [66, 52, 44] }; // dock, tile, icon (app.css .s-*)
+function dockH() { return Math.round(SIZE_PX[cfg.size][0] * (cfg.hScale || 100) / 100); }
+const WIN_H = 80 + 8 + 10 + 520 + 40; // largest dock (L at 120 %) + gaps + tallest panel + shadow
 // memory: idle dock trims WebView2 working set, any interaction restores it
 let idleT = 0, low = false;
 function activity(active) {
@@ -100,8 +105,8 @@ async function relayout(patch) {
   const hgt = WIN_H;
   // windows end exactly at the dock's edge: reserve what the dock really covers (zoom included)
   const top = cfg.position === 'top';
-  // floating: #stage keeps the dock 8px off the screen edge; add 4px breathing room above it
-  const reserve = cfg.reserve && autoHide() === 'off' ? Math.ceil(dr.height + (cfg.bar ? 0 : 12)) : 0;
+  // floating: #stage keeps the dock 8px off the screen edge; windows end right at its top
+  const reserve = cfg.reserve && autoHide() === 'off' ? Math.ceil(dr.height + (cfg.bar ? 0 : 8)) : 0;
   const key = `${cfg.position}|${reserve}|${cfg.monitor}`;
   if (key !== geoKey) {
     geoKey = key;
@@ -406,14 +411,16 @@ async function boot() {
   applyLook();
   await initGlass(() => dock);
   const list = await getApps();
-  if (!cfg._pinnedOnce) set('tips', true); // a first run
+  // a first run: hints wait, and the dock starts with Windows (Settings › System turns it off)
+  const first = !cfg._pinnedOnce;
+  if (first) { set('tips', true); set('autostart', true); }
   if (!cfg.pinned.length && !cfg._pinnedOnce) { set('pinned', defaultPins(list)); set('_pinnedOnce', true); }
   renderItems();
   updateGlass(dock);
   applyLiveGlass();
   if (cfg.autostart) invoke('autostart', { enable: true });
   if (cfg.allDesktops) invoke('set_all_desktops', { all: true });
-  initUpdate();
+  initUpdate(first);
 
   bus.on('cfg:items', renderItems);
   bus.on('cfg:wsize', renderItems);
@@ -422,7 +429,7 @@ async function boot() {
   for (const k of ['liveGlass', 'theme']) bus.on('cfg:' + k, applyLiveGlass);
   // relayout() itself notices when the native window or the reservation has to change; forcing
   // it here re-registered the reservation on every step of a slider
-  for (const k of ['theme', 'accent', 'size', 'radius', 'position', 'monitor', 'bar', 'liveGlass', 'settingsButton', 'magnify']) bus.on('cfg:' + k, applyLook);
+  for (const k of ['theme', 'accent', 'size', 'hScale', 'radius', 'position', 'monitor', 'bar', 'liveGlass', 'settingsButton', 'magnify']) bus.on('cfg:' + k, applyLook);
   listen('wins', () => { if (cfg.liveGlass) refreshBackdrop(dock); });
   for (const k of ['reserve', 'autoHide', 'peek']) bus.on('cfg:' + k, () => relayout());
   listen('cover', (v) => { covered = v; evalHide(); });
