@@ -26,9 +26,17 @@ static APPBAR_FS: AtomicBool = AtomicBool::new(false);
 
 /// Windows of a taskbar class, split into Explorer's and ours: the tray icon reader (tray.rs)
 /// runs a look-alike "Shell_TrayWnd" that keeps itself on top, so the first match is often ours.
+/// "Explorer's" means the shell's process: another smartdock (the installer's --restore-taskbar
+/// run while the old dock is still closing) has a look-alike too, and showing it puts a blank
+/// "Shell_TrayWnd" window on screen.
 fn of_class(cls: PCWSTR, ours: bool) -> Vec<HWND> {
     let mut v = Vec::new();
     unsafe {
+        let mut shell = 0u32;
+        let sw = GetShellWindow();
+        if !sw.0.is_null() {
+            GetWindowThreadProcessId(sw, Some(&mut shell));
+        }
         let mut prev = HWND::default();
         while let Ok(h) = FindWindowExW(HWND::default(), prev, cls, PCWSTR::null()) {
             if h.0.is_null() {
@@ -36,7 +44,8 @@ fn of_class(cls: PCWSTR, ours: bool) -> Vec<HWND> {
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, Some(&mut pid));
-            if (pid == std::process::id()) == ours {
+            let me = pid == std::process::id();
+            if if ours { me } else { !me && (shell == 0 || pid == shell) } {
                 v.push(h);
             }
             prev = h;
