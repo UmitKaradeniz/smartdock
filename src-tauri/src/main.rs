@@ -794,6 +794,46 @@ async fn update_install(app: AppHandle, url: String, size: u64) -> Result<(), St
     Ok(())
 }
 
+/// The version resource of an exe on disk: (major, minor, patch).
+fn file_version(p: &std::path::Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let n = GetFileVersionInfoSizeW(PCWSTR(w.as_ptr()), None);
+        if n == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        GetFileVersionInfoW(PCWSTR(w.as_ptr()), 0, n, buf.as_mut_ptr() as _).ok()?;
+        let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+        if !VerQueryValueW(buf.as_ptr() as _, w!("\\"), &mut ptr, &mut len).as_bool() || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let f = &*(ptr as *const VS_FIXEDFILEINFO);
+        Some((f.dwFileVersionMS >> 16, f.dwFileVersionMS & 0xFFFF, f.dwFileVersionLS >> 16))
+    }
+}
+/// An install replaced smartdock.exe but left this (older) dock running: it would offer the very
+/// update that is already on disk. Starts the new exe a moment after this one has exited
+/// (single-instance would hand it straight back to us otherwise). False: nothing to do.
+#[tauri::command]
+fn restart_if_replaced(app: AppHandle) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let v = &app.package_info().version;
+    if !file_version(&exe).is_some_and(|d| d > (v.major as u32, v.minor as u32, v.patch as u32)) {
+        return false;
+    }
+    use std::os::windows::process::CommandExt;
+    let line = format!("/C ping -n 3 127.0.0.1 >nul & start \"\" \"{}\"", exe.display());
+    if std::process::Command::new("cmd").raw_arg(line).creation_flags(0x0800_0000).spawn().is_err() {
+        return false;
+    }
+    app.exit(0);
+    true
+}
+
 // ---------------- custom protocol: sd://icon, thumb, art, wall ----------------
 fn decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -1276,7 +1316,7 @@ fn main() {
             get_windows, activate_window, close_window, kill_pid, jump_list, set_all_desktops, list_apps, launch, open_path, reveal, open_url,
             press_start, monitors, toggle_desktop, tray_list, tray_click, qs_get, qs_set, bt_devices, wifi_list, wifi_connect, wifi_disconnect, wifi_forget, bt_connect, bt_scan, bt_pair, bt_unpair, audio_outputs, audio_output_set, audio_apps, audio_app_set, gpu_stats, storage_info, storage_scan, temps, lhm_start, set_geometry, set_hit, pass_click, set_autohide, set_taskbar, get_stats, get_top, media_get, media_cmd, radios_get, radio_set, volume_get,
             volume_set, screen_time, find_files, claude_usage, claude_cli_usage, claude_link_get, claude_link_set, codex_usage, antigravity_usage, http_text, load_config, save_config, notif_get,
-            wallpaper_info, recycle_bin, autostart, lock_pc, set_live_glass, memory_low, set_hotkey, quit, update_install
+            wallpaper_info, recycle_bin, autostart, lock_pc, set_live_glass, memory_low, set_hotkey, quit, update_install, restart_if_replaced
         ])
         .build(tauri::generate_context!())
         .expect("tauri build");

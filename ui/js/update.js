@@ -32,6 +32,8 @@ async function check(manual = false) {
   if (!cfg.updateCheck && !manual) return;
   try {
     update.current ||= await window.__TAURI__.app.getVersion();
+    // an install left this older dock running: the newer exe is already on disk, start it instead
+    if (await invoke('restart_if_replaced')) return;
     const j = await gh('releases/latest');
     set('updLast', Date.now());
     const had = update.latest?.tag;
@@ -47,7 +49,7 @@ async function check(manual = false) {
   }
 }
 export const checkUpdate = () => check(true);
-export const openUpdate = () => update.latest && showCard('new', null, true);
+export const openUpdate = async () => update.latest && !(await invoke('restart_if_replaced')) && showCard('new', null, true);
 
 // ---------- the card ----------
 let installing = false;
@@ -55,7 +57,8 @@ function showCard(kind, notes, asked = false) {
   // never on top of something the user is doing: try again a little later
   // (unless the user asked for it, e.g. from the settings panel: then it replaces that panel)
   if (isOpen('update')) return;
-  if (isOpen() && !asked) return setTimeout(() => showCard(kind, notes), 5 * 60e3);
+  // (by then an install may already have replaced the exe under this dock)
+  if (isOpen() && !asked) return setTimeout(async () => { if (kind !== 'new' || !(await invoke('restart_if_replaced'))) showCard(kind, notes); }, 5 * 60e3);
   const l = update.latest;
   if (kind === 'new' && !l) return;
   const items = kind === 'new' ? l.notes : notes;
