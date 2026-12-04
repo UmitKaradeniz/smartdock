@@ -2,7 +2,7 @@
 ; Each hook asks the installed exe to put it back (a no-op when it was not hidden).
 
 !macro NSIS_HOOK_POSTINSTALL
-  ${If} $UpdateMode == 0
+  ${If} $UpdateMode <> 1
     ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
       ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --restore-taskbar'
     ${EndIf}

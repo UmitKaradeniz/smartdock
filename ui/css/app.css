@@ -17,7 +17,7 @@
   --line: rgba(255, 255, 255, 0.09);
   --tint: rgba(9, 13, 30, 0.6);
   --rim: rgba(255, 255, 255, 0.22);
-  --panel: rgba(16, 19, 28, 0.84);
+  --panel: rgba(16, 19, 28, 0.99);
   --panel-blur: 26px;
   --panel-rim: rgba(255, 255, 255, 0.15);
   --panel-2: rgba(255, 255, 255, 0.05);
@@ -28,15 +28,15 @@
   --up: #d97757;
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
 }
-.t-black { --tint: rgba(10, 10, 12, 0.94); --rim: rgba(255, 255, 255, 0.12); --panel: rgba(10, 10, 13, 0.94); --panel-rim: rgba(255, 255, 255, 0.11); }
-.t-glass { --tint: rgba(255, 255, 255, 0.06); --rim: rgba(255, 255, 255, 0.5); --tile: rgba(255, 255, 255, 0.1); --tile-hi: rgba(255, 255, 255, 0.18); --panel: rgba(18, 22, 36, 0.74); --panel-rim: rgba(255, 255, 255, 0.26); }
-.t-ios { --tint: rgba(255, 255, 255, 0.16); --rim: rgba(255, 255, 255, 0.62); --tile: rgba(255, 255, 255, 0.14); --tile-hi: rgba(255, 255, 255, 0.24); --line: rgba(255, 255, 255, 0.16); --panel: rgba(24, 28, 44, 0.76); --panel-rim: rgba(255, 255, 255, 0.3); }
+.t-black { --tint: rgba(10, 10, 12, 0.94); --rim: rgba(255, 255, 255, 0.12); --panel: rgba(10, 10, 13, 0.99); --panel-rim: rgba(255, 255, 255, 0.11); }
+.t-glass { --tint: rgba(255, 255, 255, 0.06); --rim: rgba(255, 255, 255, 0.5); --tile: rgba(255, 255, 255, 0.1); --tile-hi: rgba(255, 255, 255, 0.18); --panel: rgba(18, 22, 36, 0.99); --panel-rim: rgba(255, 255, 255, 0.26); }
+.t-ios { --tint: rgba(255, 255, 255, 0.16); --rim: rgba(255, 255, 255, 0.62); --tile: rgba(255, 255, 255, 0.14); --tile-hi: rgba(255, 255, 255, 0.24); --line: rgba(255, 255, 255, 0.16); --panel: rgba(24, 28, 44, 0.99); --panel-rim: rgba(255, 255, 255, 0.3); }
 .t-ios .glass-img { filter: url(#lens) saturate(1.85) brightness(1.06); }
 .t-white {
   --fg: #12151c; --fg2: rgba(18, 21, 28, 0.62); --fg3: rgba(18, 21, 28, 0.4);
   --tile: rgba(0, 0, 0, 0.045); --tile-hi: rgba(0, 0, 0, 0.08); --line: rgba(0, 0, 0, 0.08);
   --tint: rgba(248, 249, 252, 0.8); --rim: rgba(255, 255, 255, 0.9);
-  --panel: rgba(250, 251, 254, 0.86); --panel-rim: rgba(255, 255, 255, 0.95); --panel-2: rgba(0, 0, 0, 0.035);
+  --panel: rgba(250, 251, 254, 0.98); --panel-rim: rgba(255, 255, 255, 0.95); --panel-2: rgba(0, 0, 0, 0.035);
   --shadow: 0 14px 36px rgba(20, 30, 60, 0.2), 0 2px 8px rgba(20, 30, 60, 0.1);
 }
 .s-S { --dock-h: 48px; --tile-h: 38px; --icon: 30px; }
