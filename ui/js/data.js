@@ -6,7 +6,13 @@ import { $t, LANG } from './i18n.js';
 export const HIST_LEN = 40;
 export const hist = { cpu: [], down: [], up: [], gpu: [] };
 
-const j = (u) => fetch(u).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); });
+const j = (u, ms = 12000) => {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), ms);
+  return fetch(u, { signal: ac.signal })
+    .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .finally(() => clearTimeout(t));
+};
 
 export function initData() {
   defineService('stats', async () => {
@@ -78,7 +84,9 @@ export function parseCliUsage(text, now = new Date()) {
     const d = new Date(now);
     d.setHours((+hh % 12) + (ap.toLowerCase() === 'pm' ? 12 : 0), +(mi || 0), 0, 0);
     if (mon) {
-      d.setMonth(MON.indexOf(mon), +day);
+      const mi_idx = MON.indexOf(mon);
+      if (mi_idx < 0) return null;
+      d.setMonth(mi_idx, +day);
       if (now - d > 2 * 864e5) d.setFullYear(d.getFullYear() + 1); // late December -> January
     } else if (d < now) d.setDate(d.getDate() + 1);
     return d.toISOString();
@@ -250,6 +258,7 @@ function parseIcs(text, color, src) {
 async function loadIcs() {
   const all = [];
   for (const f of cfg.ics) {
+    if (!/^https?:\/\/|^webcal:\/\//i.test(f?.url || '')) continue;
     try { all.push(...parseIcs(await invoke('http_text', { url: f.url }), f.color || '#4f8cff', f.name)); } catch (e) { console.warn('ics', f.url, e); }
   }
   return all;
@@ -257,10 +266,10 @@ async function loadIcs() {
 
 function expand(e, from, to, out) {
   const r = e.rrule;
+  const f = r ? r.FREQ : e.repeat;
+  const iv = Math.max(1, (r && +r.INTERVAL) || 1);
   const step = (d, n) => {
     const x = new Date(d);
-    const f = r ? r.FREQ : e.repeat;
-    const iv = (r && +r.INTERVAL) || 1;
     if (f === 'DAILY' || f === 'daily') x.setDate(x.getDate() + n * iv);
     else if (f === 'WEEKLY' || f === 'weekly') x.setDate(x.getDate() + 7 * n * iv);
     else if (f === 'MONTHLY' || f === 'monthly') x.setMonth(x.getMonth() + n * iv);
@@ -274,8 +283,14 @@ function expand(e, from, to, out) {
   }
   const until = r?.UNTIL ? icsDate(r.UNTIL)?.d : null;
   const count = r?.COUNT ? +r.COUNT : Infinity;
-  for (let n = 0; n < 2000 && n < count; n++) {
-    const d = step(e.start, n);
+  let startN = 0;
+  if (e.start < from) {
+    const diffDays = Math.floor((from - e.start) / 864e5);
+    if (f === 'DAILY' || f === 'daily') startN = Math.max(0, Math.floor(diffDays / iv) - 1);
+    else if (f === 'WEEKLY' || f === 'weekly') startN = Math.max(0, Math.floor(diffDays / (7 * iv)) - 1);
+  }
+  for (let i = 0; i < 2000 && startN + i < count; i++) {
+    const d = step(e.start, startN + i);
     if (d >= to || (until && d > until)) break;
     if (d >= from) out.push({ ...e, start: d });
   }
@@ -312,7 +327,34 @@ export const timers = {
   timer: { end: 0, left: 0, total: 0 },
   sw: { start: 0, acc: 0, run: false, laps: [] },
 };
-const announce = () => bus.emit('timers', timers);
+let timerLoop = 0;
+function syncTimerLoop() {
+  const p = timers.pomo, t = timers.timer;
+  const active = (p.mode !== 'idle' && !p.left) || (t.end > 0 && !t.left);
+  if (active && !timerLoop) {
+    timerLoop = setInterval(() => {
+      const now = Date.now();
+      if (p.mode !== 'idle' && !p.left && now >= p.end) {
+        const wasFocus = p.mode === 'focus';
+        p.mode = wasFocus ? 'rest' : 'focus';
+        if (!wasFocus) p.round++;
+        p.end = now + (wasFocus ? cfg.pomodoro.rest : cfg.pomodoro.focus) * 60e3;
+        bus.emit('alarm', wasFocus ? $t('Odak bitti - mola zamanı') : $t('Mola bitti - odaklanma zamanı'));
+        announce();
+      }
+      if (t.end && !t.left && now >= t.end) {
+        t.end = 0; t.total = 0;
+        bus.emit('alarm', $t('Zamanlayıcı bitti'));
+        announce();
+      }
+      syncTimerLoop();
+    }, 500);
+  } else if (!active && timerLoop) {
+    clearInterval(timerLoop);
+    timerLoop = 0;
+  }
+}
+const announce = () => { syncTimerLoop(); bus.emit('timers', timers); };
 export function pomoStart() {
   const p = timers.pomo;
   if (p.mode === 'idle') { p.mode = 'focus'; p.round++; p.end = Date.now() + cfg.pomodoro.focus * 60e3; }
@@ -336,22 +378,5 @@ export function swToggle() {
 }
 export function swReset() { Object.assign(timers.sw, { start: 0, acc: 0, run: false, laps: [] }); announce(); }
 export const swValue = () => timers.sw.acc + (timers.sw.run ? Date.now() - timers.sw.start : 0);
-
-setInterval(() => {
-  const now = Date.now(), p = timers.pomo, t = timers.timer;
-  if (p.mode !== 'idle' && !p.left && now >= p.end) {
-    const wasFocus = p.mode === 'focus';
-    p.mode = wasFocus ? 'rest' : 'focus';
-    if (!wasFocus) p.round++;
-    p.end = now + (wasFocus ? cfg.pomodoro.rest : cfg.pomodoro.focus) * 60e3;
-    bus.emit('alarm', wasFocus ? $t('Odak bitti - mola zamanı') : $t('Mola bitti - odaklanma zamanı'));
-    announce();
-  }
-  if (t.end && !t.left && now >= t.end) {
-    t.end = 0; t.total = 0;
-    bus.emit('alarm', $t('Zamanlayıcı bitti'));
-    announce();
-  }
-}, 500);
 
 export const today = () => ymd(new Date());

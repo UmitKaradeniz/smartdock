@@ -137,7 +137,7 @@ fn start() -> Option<DeviceWatcher> {
     w.Added(&TypedEventHandler::new(|_, d: &Option<DeviceInformation>| {
         if let Some(d) = d {
             let (id, name) = (d.Id()?.to_string(), d.Name()?.to_string());
-            let mut f = FOUND.lock().unwrap();
+            let mut f = FOUND.lock().unwrap_or_else(|e| e.into_inner());
             if !name.trim().is_empty() && !f.iter().any(|x| x.0 == id) {
                 f.push((id, name));
             }
@@ -150,7 +150,7 @@ fn start() -> Option<DeviceWatcher> {
     w.Removed(&TypedEventHandler::new(|_, u: &Option<DeviceInformationUpdate>| {
         if let Some(u) = u {
             let id = u.Id()?.to_string();
-            FOUND.lock().unwrap().retain(|x| x.0 != id);
+            FOUND.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != id);
         }
         Ok(())
     }))

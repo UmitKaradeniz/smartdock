@@ -24,7 +24,7 @@ pub fn start() {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
             while let Ok(job) = rx.recv() {
-                job();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             }
         })
         .unwrap();
@@ -33,13 +33,18 @@ pub fn start() {
 }
 
 /// Runs `f` on the shell thread and waits for the result.
-pub fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+pub fn run<R: Send + Default + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
     let (tx, rx) = channel();
     let job: Job = Box::new(move || {
         let _ = tx.send(f());
     });
-    WORKER.get().unwrap().lock().unwrap().send(job).unwrap();
-    rx.recv().unwrap()
+    let Some(w) = WORKER.get() else { return R::default() };
+    let Ok(g) = w.lock() else { return R::default() };
+    if g.send(job).is_err() {
+        return R::default();
+    }
+    drop(g);
+    rx.recv().unwrap_or_default()
 }
 
 unsafe fn pwstr(p: PWSTR) -> String {
@@ -120,6 +125,9 @@ unsafe fn bitmap_png(hb: HBITMAP) -> Option<Vec<u8>> {
         return None;
     }
     let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+    if w <= 0 || h <= 0 || w > 4096 || h > 4096 {
+        return None;
+    }
     let mut bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -132,8 +140,11 @@ unsafe fn bitmap_png(hb: HBITMAP) -> Option<Vec<u8>> {
         },
         ..Default::default()
     };
-    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
     let dc = GetDC(None);
+    if dc.0.is_null() {
+        return None;
+    }
     let lines = GetDIBits(dc, hb, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
     ReleaseDC(None, dc);
     if lines == 0 {
@@ -162,6 +173,12 @@ unsafe fn bitmap_png(hb: HBITMAP) -> Option<Vec<u8>> {
         wr.write_image_data(&buf).ok()?;
     }
     Some(png_out)
+}
+
+/// Fast lock-only cache lookup for `sd://icon` and `sd://thumb`.
+pub fn cached_image(name: &str, size: i32, thumb: bool) -> Option<Vec<u8>> {
+    let key = format!("{}|{}|{}", name, size, thumb);
+    ICONS.get()?.lock().ok()?.get(&key).cloned()
 }
 
 /// `name` is a filesystem path or an AppsFolder id ("shell:AppsFolder\..." is added for ids).

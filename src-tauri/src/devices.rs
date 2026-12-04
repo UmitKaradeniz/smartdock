@@ -9,12 +9,25 @@ use windows::Media::Control::{
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+
+struct MtaGuard(bool);
+impl Drop for MtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+thread_local! {
+    static MTA_INIT: MtaGuard = unsafe {
+        MtaGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok())
+    };
+}
 
 pub fn mta() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    MTA_INIT.with(|_| {});
 }
 
 #[derive(Serialize, Clone, PartialEq, Default)]

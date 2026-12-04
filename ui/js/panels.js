@@ -52,6 +52,7 @@ export async function openPanel(id, anchor, { w, h: ph, cls = '' }, build) {
 
 export function place(el, anchor, w) {
   const dock = document.querySelector('.dock');
+  if (!dock) return;
   const dr = dock.getBoundingClientRect();
   const ar = (anchor || dock).getBoundingClientRect();
   let x = ar.left + ar.width / 2 - w / 2;
@@ -94,6 +95,7 @@ export function showToast({ text, kind }) {
   el.querySelector('span').textContent = text;
   layer().append(el);
   const go = () => {
+    if (!dock) { el.style.bottom = '16px'; return; }
     const dr = dock.getBoundingClientRect();
     if (document.body.classList.contains('top')) el.style.top = dr.bottom + 10 + 'px';
     else el.style.bottom = innerHeight - dr.top + 10 + 'px';

@@ -41,8 +41,15 @@ jobs:
         shell: bash
         run: for f in ui/js/*.js ui/js/lang/*.js; do node --check "$f"; done
 
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Build installer
-        run: npx tauri build
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$env:USERPROFILE=/home --remap-path-prefix=$PWD=/src"
+          npx tauri build
 
       - name: Collect installer
         id: setup
@@ -61,7 +68,7 @@ jobs:
           if-no-files-found: error
 
       - name: Sign with SignPath
-        if: env.HAS_SIGNPATH == 'true'
+        if: startsWith(github.ref, 'refs/tags/') && env.HAS_SIGNPATH == 'true'
         uses: signpath/github-action-submit-signing-request@v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -87,7 +94,7 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"
           if [ -f CHANGELOG.md ]; then
-            awk -v v="$v" '/^## /{f=($2==v||$2=="v"v);next} f' CHANGELOG.md > notes.md
+            awk -v v="$v" '/^## /{gsub(/[\[\]]/,"",$2); f=($2==v||$2=="v"v);next} f' CHANGELOG.md > notes.md
           fi
           if [ ! -s notes.md ]; then
             prev=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)

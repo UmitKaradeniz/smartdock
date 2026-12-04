@@ -290,6 +290,13 @@ fn run_prev(cmd: &str, input: &str) -> Option<Vec<u8>> {
         let Ok(mut ch) = Command::new(sh).args([flag, cmd]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn() else {
             continue;
         };
+        let reader = ch.stdout.take().map(|mut so| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = so.read_to_end(&mut out);
+                out
+            })
+        });
         if let Some(mut si) = ch.stdin.take() {
             let _ = si.write_all(input.as_bytes());
         }
@@ -297,14 +304,13 @@ fn run_prev(cmd: &str, input: &str) -> Option<Vec<u8>> {
         loop {
             match ch.try_wait() {
                 Ok(Some(st)) if st.success() => {
-                    let mut out = vec![];
-                    ch.stdout.take()?.read_to_end(&mut out).ok()?;
-                    return Some(out);
+                    return reader.and_then(|t| t.join().ok());
                 }
                 Ok(Some(_)) => break,
                 Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
                 _ => {
                     let _ = ch.kill();
+                    let _ = ch.wait();
                     break;
                 }
             }

@@ -95,7 +95,6 @@ export const WX_TEXT = { sun: $t('Açık'), moon: $t('Açık'), partly: $t('Par�
 const SUN = '<circle cx="15" cy="13" r="6.2" fill="url(#wsun)"/><g stroke="#ffcf4a" stroke-width="1.8" stroke-linecap="round"><path d="M15 2.6v2.2M15 21.2v2.2M4.6 13h2.2M23.2 13h2.2M7.6 5.6l1.6 1.6M20.8 18.8l1.6 1.6M7.6 20.4l1.6-1.6M20.8 7.2l1.6-1.6"/></g>';
 const MOON = '<path d="M19.5 17.8A8 8 0 0 1 12.2 5a8 8 0 1 0 7.3 12.8Z" fill="url(#wmoon)"/>';
 const CLOUD = (x = 0, y = 0, o = 1) => `<path transform="translate(${x} ${y})" d="M9 25h14.5a5.5 5.5 0 0 0 .6-11 7.5 7.5 0 0 0-14.3 1.8A4.6 4.6 0 0 0 9 25Z" fill="url(#wcloud)" opacity="${o}"/>`;
-const DEFS = '<defs><radialGradient id="wsun" cx=".4" cy=".35" r=".7"><stop offset="0" stop-color="#fff3a8"/><stop offset=".55" stop-color="#ffc533"/><stop offset="1" stop-color="#ff9d1a"/></radialGradient><linearGradient id="wcloud" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#cfdcf0"/></linearGradient><linearGradient id="wmoon" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff7d6"/><stop offset="1" stop-color="#e8c66a"/></linearGradient></defs>';
 const WX = {
   sun: SUN,
   moon: MOON,
@@ -108,7 +107,7 @@ const WX = {
   storm: CLOUD(0, -3) + '<path d="m16.5 22-3 4.5h3l-1.5 4 4.5-5.5h-3l1.5-3z" fill="#ffd23f"/>',
 };
 export function wxIcon(kind, size = 28) {
-  return `<svg class="wx" width="${size}" height="${size}" viewBox="0 0 30 30" aria-hidden="true">${DEFS}${WX[kind] || WX.cloud}</svg>`;
+  return `<svg class="wx" width="${size}" height="${size}" viewBox="0 0 30 30" aria-hidden="true">${WX[kind] || WX.cloud}</svg>`;
 }
 
 // Brand-neutral marks for AI usage tiles (simple geometric, not logos).

@@ -5,7 +5,7 @@ import { openPanel, closePanel } from './panels.js';
 import { widgets, CATS } from './widgets.js';
 import { geocode, locate } from './data.js';
 import { update, openUpdate, checkUpdate } from './update.js';
-import { $t, langSetting, setLang } from './i18n.js';
+import { $t, langSetting, setLang, LANG } from './i18n.js';
 import { wallpaperUrl } from './glass.js';
 
 const ACCENTS = ['#4f8cff', '#9b6bff', '#ff5fa2', '#ff4d4f', '#ff8a1f', '#ffc21a', '#2fd27a', '#14c6c0', '#8b93a7'];
@@ -80,6 +80,8 @@ const card = (title, ...rows) => h('section', { class: 'sgroup' }, title ? h('h3
 /** Two columns of groups: a page fits the sheet instead of scrolling (one column when narrow). */
 const cols = (left, right) => h('div', { class: 'scols' }, h('div', { class: 'scol' }, left), h('div', { class: 'scol' }, right));
 
+const fmtPct = (n) => (LANG === 'tr' ? `%${n}` : `${n}%`);
+
 /** While a slider is dragged the sheet steps aside and only its row stays, so the real dock shows the change. */
 const trial = (el) => {
   el.addEventListener('pointerdown', () => {
@@ -87,18 +89,23 @@ const trial = (el) => {
     if (!rw || !p) return;
     p.classList.add('trial');
     rw.classList.add('live');
-    const end = () => { p.classList.remove('trial'); rw.classList.remove('live'); };
-    addEventListener('pointerup', end, { once: true });
-    addEventListener('pointercancel', end, { once: true });
+    const end = () => {
+      p.classList.remove('trial');
+      rw.classList.remove('live');
+      removeEventListener('pointerup', end);
+      removeEventListener('pointercancel', end);
+    };
+    addEventListener('pointerup', end);
+    addEventListener('pointercancel', end);
   });
   return el;
 };
 /** Slider with its value; the track is filled up to the value. */
 const rng = (key, min, max, step, onInput) => {
-  const v = h('b', { class: 'rval' }, `%${cfg[key]}`);
+  const v = h('b', { class: 'rval' }, fmtPct(cfg[key]));
   const r = trial(h('input', { type: 'range', min, max, step, value: cfg[key], 'aria-label': key }));
   const fill = () => r.style.setProperty('--p', ((r.value - min) / (max - min)) * 100 + '%');
-  r.oninput = () => { set(key, +r.value); v.textContent = `%${r.value}`; fill(); onInput?.(); };
+  r.oninput = () => { set(key, +r.value); v.textContent = fmtPct(r.value); fill(); onInput?.(); };
   fill();
   return [r, v];
 };
@@ -111,7 +118,7 @@ const isZone = (tz) => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); 
 const PV_H = { S: 24, M: 28, L: 33 };
 const pvRadius = (el) => {
   el.style.setProperty('--pv-r', Math.round((PV_H[cfg.size] / 2) * (cfg.radius / 100)) + 'px');
-  el.querySelector('.pvk')?.setAttribute('data-v', `%${cfg.radius}`);
+  el.querySelector('.pvk')?.setAttribute('data-v', fmtPct(cfg.radius));
 };
 const preview = (redraw) => {
   const now = new Date();
@@ -140,14 +147,18 @@ const preview = (redraw) => {
     };
     const up = (ev) => {
       dock.removeEventListener('pointermove', mv);
+      dock.removeEventListener('pointerup', up);
+      dock.removeEventListener('pointercancel', up);
       dock.classList.remove('drag');
       dock.style.translate = '';
       el.classList.remove('to-top', 'to-bot');
+      if (ev.type === 'pointercancel') return;
       const pos = ev.clientY < box.top + box.height / 2 ? 'top' : 'bottom';
       if (Math.abs(dy) > 6 && pos !== cfg.position) { blip('ok'); el.classList.toggle('top', pos === 'top'); set('position', pos); }
     };
     dock.addEventListener('pointermove', mv);
-    dock.addEventListener('pointerup', up, { once: true });
+    dock.addEventListener('pointerup', up);
+    dock.addEventListener('pointercancel', up);
   });
   dock.addEventListener('dblclick', () => { blip('ok'); set('bar', !cfg.bar); });
   knob?.addEventListener('pointerdown', (e) => {
@@ -159,8 +170,16 @@ const preview = (redraw) => {
       const v = Math.max(0, Math.min(100, Math.round(r0 + (ev.clientX - x0) * 1.5)));
       if (v !== cfg.radius) { set('radius', v); pvRadius(el); }
     };
+    const done = () => {
+      knob.removeEventListener('pointermove', mv);
+      knob.removeEventListener('pointerup', done);
+      knob.removeEventListener('pointercancel', done);
+      el.classList.remove('tuning');
+      redraw();
+    };
     knob.addEventListener('pointermove', mv);
-    knob.addEventListener('pointerup', () => { knob.removeEventListener('pointermove', mv); el.classList.remove('tuning'); redraw(); }, { once: true });
+    knob.addEventListener('pointerup', done);
+    knob.addEventListener('pointercancel', done);
   });
   return el;
 };
@@ -374,7 +393,7 @@ const PAGES = {
         row($t('Kripto paralar'), coins, $t('CoinGecko kimlikleri: bitcoin, ethereum, solana'), true)),
       card($t('AI limitleri'),
         row($t('Claude limitleri'), info($t('Claude masaüstü / Claude Code')), $t('Claude masaüstünün kaydı okunur; eskiyse Claude Code’un /usage komutu sorulur.')),
-        row('ChatGPT limitleri', info($t('Codex CLI oturumu')), $t('\'codex login\' ile giriş yaptıysan otomatik okunur.')),
+        row($t('ChatGPT limitleri'), info($t('Codex CLI oturumu')), $t('\'codex login\' ile giriş yaptıysan otomatik okunur.')),
         row($t('Antigravity limitleri'), info($t('Kapalı')), $t('Google kuralları gereği okunmuyor; resmî kota API’si yok.'))),
     )];
   },
@@ -402,7 +421,7 @@ export function openSettings(tab = 'look') {
     const sp = root.querySelector('.sp'), side = root.querySelector('.side'), body = root.querySelector('.set'), title = root.querySelector('.stitle');
     const q = root.querySelector('.ssearch input');
     const wall = wallpaperUrl();
-    if (wall) sp.style.setProperty('--wall', `url("${wall}")`);
+    if (wall) sp.style.setProperty('--wall', `url("${wall.replace(/["\\]/g, '\\$&')}")`);
     root.querySelector('.sclose').onclick = () => { blip(); closePanel(); };
     // hold the eye: the sheet fades out and the real dock shows
     const eye = root.querySelector('.speek');
@@ -549,10 +568,10 @@ export function openSettings(tab = 'look') {
       next.focus();
       next.click();
     });
-    if (!update.current) window.__TAURI__.app.getVersion().then((v) => { update.current = v; drawUpd(); if (cur === 'about') render(); });
+    if (!update.current) window.__TAURI__.app.getVersion().then((v) => { update.current = v; if (!root.isConnected) return; drawUpd(); if (cur === 'about') render(); }).catch(() => {});
 
     show(PAGES[tab] ? tab : 'look');
-    invoke('monitors').then((m) => { monitors = m; index = null; if (cur === 'dock') render(); }).catch(() => {});
+    invoke('monitors').then((m) => { if (!root.isConnected) return; monitors = m; index = null; if (cur === 'dock') render(); }).catch(() => {});
     // some settings also change from outside the panel (drag to the other edge, search commands, the preview);
     // they redraw the page that shows them once the segmented thumb has slid
     let lt = 0;
@@ -581,7 +600,7 @@ export function openPicker() {
     };
     const card = (w) => {
       const on = cfg.items.includes(w.id);
-      const c = h('div', { class: `wprev${on ? ' on' : ''}`, title: w.desc, onclick: () => toggle(w, c) },
+      const c = h('div', { class: `wprev${on ? ' on' : ''}`, role: 'button', tabindex: '0', 'aria-pressed': String(on), title: w.desc, onclick: () => toggle(w, c), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(w, c); } } },
         h('div', { class: 'stagebox' }, preview(w), h('span', { class: 'mark', html: icon(on ? 'check' : 'plus', 12) })),
         h('div', { class: 'wn' }, w.name));
       return c;

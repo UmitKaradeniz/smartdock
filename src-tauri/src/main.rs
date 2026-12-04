@@ -50,6 +50,16 @@ static FS_HIDDEN: AtomicBool = AtomicBool::new(false);
 static LAST_FG: AtomicIsize = AtomicIsize::new(0);
 static START_FG: AtomicBool = AtomicBool::new(false);
 static START_CLOSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HOOKS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static FS_WAKE: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+
+fn fs_signal(on: bool) {
+    if let Some((m, cv)) = FS_WAKE.get() {
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        *g = on;
+        cv.notify_all();
+    }
+}
 
 fn data(f: &str) -> PathBuf {
     DATA.get().unwrap().join(f)
@@ -76,7 +86,7 @@ unsafe extern "system" fn no_frame(h: HWND, msg: u32, wp: windows::Win32::Founda
     let sh = SHELLHOOK.load(Ordering::Relaxed);
     if sh != 0 && msg == sh {
         // HSHELL_FLASH = HSHELL_REDRAW | HSHELL_HIGHBIT; activation or destruction clears it
-        let mut f = FLASHING.lock().unwrap();
+        let mut f = FLASHING.lock().unwrap_or_else(|e| e.into_inner());
         match wp.0 {
             0x8006 => {
                 if !f.contains(&lp.0) {
@@ -94,6 +104,11 @@ unsafe extern "system" fn no_frame(h: HWND, msg: u32, wp: windows::Win32::Founda
                 let _ = a.emit("flush", ());
             }
         }
+        WM_SETTINGCHANGE if wp.0 == SPI_SETDESKWALLPAPER.0 as usize => {
+            if let Some(a) = APP.get() {
+                let _ = a.emit("wallpaper", ());
+            }
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             let r = DefSubclassProc(h, msg, wp, lp);
             if let Some(a) = APP.get() {
@@ -106,7 +121,7 @@ unsafe extern "system" fn no_frame(h: HWND, msg: u32, wp: windows::Win32::Founda
         // Windows pushes windows out of a shrunken work area (our own appbar included), which
         // lifted the dock off the screen edge; only set_geometry decides where the dock sits.
         WM_WINDOWPOSCHANGING => {
-            let t = TARGET.lock().unwrap();
+            let t = TARGET.lock().unwrap_or_else(|e| e.into_inner());
             if let Some([x, y, w, ht]) = *t {
                 let p = &mut *(lp.0 as *mut WINDOWPOS);
                 if p.flags.0 & SWP_NOMOVE.0 == 0 {
@@ -139,8 +154,7 @@ fn shell_open(file: &str, args: &str) {
 }
 
 // ---------------- commands ----------------
-#[tauri::command]
-fn get_windows() -> Value {
+fn windows_snapshot() -> (Vec<wins::Win>, isize, Vec<isize>) {
     let own = OWN.load(Ordering::SeqCst);
     let fg = wins::foreground();
     if fg != own && fg != 0 {
@@ -148,11 +162,20 @@ fn get_windows() -> Value {
     }
     let list = wins::list(own);
     let flash: Vec<isize> = {
-        let mut f = FLASHING.lock().unwrap();
+        let mut f = FLASHING.lock().unwrap_or_else(|e| e.into_inner());
         f.retain(|h| *h != fg && list.iter().any(|w| w.hwnd == *h));
         f.clone()
     };
-    json!({"list": list, "fg": LAST_FG.load(Ordering::SeqCst), "flash": flash})
+    (list, LAST_FG.load(Ordering::SeqCst), flash)
+}
+#[tauri::command]
+async fn get_windows() -> Value {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (list, fg, flash) = windows_snapshot();
+        json!({"list": list, "fg": fg, "flash": flash})
+    })
+    .await
+    .unwrap_or_else(|_| json!({"list": [], "fg": 0, "flash": []}))
 }
 #[tauri::command]
 fn activate_window(hwnd: isize, toggle: bool) {
@@ -167,7 +190,7 @@ fn close_window(hwnd: isize) {
 /// Recent items of an app's jump list (async: the shell thread may be busy with icons).
 #[tauri::command]
 async fn jump_list(app_id: String) -> Vec<shellitems::Recent> {
-    shellitems::recent(app_id, 8)
+    tauri::async_runtime::spawn_blocking(move || shellitems::recent(app_id, 8)).await.unwrap_or_default()
 }
 /// Windows setting "show windows of all desktops on the taskbar".
 #[tauri::command]
@@ -177,15 +200,19 @@ fn set_all_desktops(all: bool) {
 /// async: off the UI thread, so ending a hung app never stalls the dock
 #[tauri::command]
 async fn kill_pid(pids: Vec<u32>) {
-    wins::kill(&pids)
+    let _ = tauri::async_runtime::spawn_blocking(move || wins::kill(&pids)).await;
 }
 #[tauri::command]
 async fn list_apps(refresh: bool) -> Vec<shellitems::App> {
-    if refresh || APPS.lock().unwrap().is_empty() {
-        let a = shellitems::list_apps();
-        *APPS.lock().unwrap() = a;
-    }
-    APPS.lock().unwrap().clone()
+    tauri::async_runtime::spawn_blocking(move || {
+        if refresh || APPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            let a = shellitems::list_apps();
+            *APPS.lock().unwrap_or_else(|e| e.into_inner()) = a;
+        }
+        APPS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    })
+    .await
+    .unwrap_or_default()
 }
 #[tauri::command]
 fn launch(id: String) {
@@ -201,7 +228,8 @@ fn open_path(path: String) {
 }
 #[tauri::command]
 fn reveal(path: String) {
-    shell_open("explorer.exe", &format!("/select,\"{}\"", path))
+    let safe = path.replace('"', "");
+    shell_open("explorer.exe", &format!("/select,\"{}\"", safe))
 }
 #[tauri::command]
 fn open_url(url: String) {
@@ -211,78 +239,123 @@ fn open_url(url: String) {
 }
 #[tauri::command]
 async fn qs_get() -> Value {
-    devices::mta();
-    quick::qs_get()
+    tauri::async_runtime::spawn_blocking(|| {
+        devices::mta();
+        quick::qs_get()
+    })
+    .await
+    .unwrap_or(Value::Null)
 }
 #[tauri::command]
 async fn qs_set(kind: String, on: bool) -> bool {
-    devices::mta();
-    quick::qs_set(&kind, on)
+    tauri::async_runtime::spawn_blocking(move || {
+        devices::mta();
+        quick::qs_set(&kind, on)
+    })
+    .await
+    .unwrap_or(false)
 }
 #[tauri::command]
 async fn bt_devices() -> Vec<Value> {
-    devices::mta();
-    quick::bt_devices()
+    tauri::async_runtime::spawn_blocking(|| {
+        devices::mta();
+        quick::bt_devices()
+    })
+    .await
+    .unwrap_or_default()
 }
 #[tauri::command]
 async fn wifi_list(scan: bool) -> Value {
-    wifi::list(scan)
+    tauri::async_runtime::spawn_blocking(move || wifi::list(scan)).await.unwrap_or(Value::Null)
 }
 #[tauri::command]
 async fn wifi_connect(ssid: String, password: Option<String>) -> Result<(), String> {
-    wifi::connect(&ssid, password).map_err(String::from)
+    tauri::async_runtime::spawn_blocking(move || wifi::connect(&ssid, password).map_err(String::from))
+        .await
+        .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn wifi_disconnect() -> bool {
-    wifi::disconnect()
+    tauri::async_runtime::spawn_blocking(wifi::disconnect).await.unwrap_or(false)
 }
 #[tauri::command]
 async fn wifi_forget(ssid: String) -> bool {
-    wifi::forget(&ssid)
+    tauri::async_runtime::spawn_blocking(move || wifi::forget(&ssid)).await.unwrap_or(false)
 }
 #[tauri::command]
 async fn bt_connect(id: String, name: String, on: bool) -> bool {
-    devices::mta();
-    bt::connect(&id, &name, on)
+    tauri::async_runtime::spawn_blocking(move || {
+        devices::mta();
+        bt::connect(&id, &name, on)
+    })
+    .await
+    .unwrap_or(false)
 }
 #[tauri::command]
 async fn bt_scan() -> Vec<Value> {
-    devices::mta();
-    bt::scan()
+    tauri::async_runtime::spawn_blocking(|| {
+        devices::mta();
+        bt::scan()
+    })
+    .await
+    .unwrap_or_default()
 }
 #[tauri::command]
 async fn bt_pair(id: String) -> bool {
-    devices::mta();
-    bt::pair(&id)
+    tauri::async_runtime::spawn_blocking(move || {
+        devices::mta();
+        bt::pair(&id)
+    })
+    .await
+    .unwrap_or(false)
 }
 #[tauri::command]
 async fn bt_unpair(id: String) -> bool {
-    devices::mta();
-    bt::unpair(&id)
+    tauri::async_runtime::spawn_blocking(move || {
+        devices::mta();
+        bt::unpair(&id)
+    })
+    .await
+    .unwrap_or(false)
 }
 #[tauri::command]
 async fn audio_outputs() -> Vec<devices::Output> {
-    devices::mta();
-    devices::outputs()
+    tauri::async_runtime::spawn_blocking(|| {
+        devices::mta();
+        devices::outputs()
+    })
+    .await
+    .unwrap_or_default()
 }
 #[tauri::command]
 async fn audio_output_set(id: String) -> bool {
-    devices::mta();
-    devices::set_output(&id)
+    tauri::async_runtime::spawn_blocking(move || {
+        devices::mta();
+        devices::set_output(&id)
+    })
+    .await
+    .unwrap_or(false)
 }
 #[tauri::command]
 async fn audio_apps() -> Vec<devices::AppVol> {
-    devices::mta();
-    devices::app_volumes()
+    tauri::async_runtime::spawn_blocking(|| {
+        devices::mta();
+        devices::app_volumes()
+    })
+    .await
+    .unwrap_or_default()
 }
 #[tauri::command]
 async fn audio_app_set(pid: u32, level: Option<f32>, muted: Option<bool>) {
-    devices::mta();
-    devices::set_app_volume(pid, level, muted)
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        devices::mta();
+        devices::set_app_volume(pid, level, muted)
+    })
+    .await;
 }
 #[tauri::command]
 async fn gpu_stats() -> Value {
-    gpu::stats()
+    tauri::async_runtime::spawn_blocking(gpu::stats).await.unwrap_or(Value::Null)
 }
 #[tauri::command]
 fn storage_info() -> Value {
@@ -294,7 +367,7 @@ async fn storage_scan() -> Value {
 }
 #[tauri::command]
 async fn temps() -> Value {
-    quick::temps()
+    tauri::async_runtime::spawn_blocking(quick::temps).await.unwrap_or(Value::Null)
 }
 /// One-time: LHM runs hidden at every logon (one UAC prompt), and is started now.
 #[tauri::command]
@@ -386,7 +459,8 @@ unsafe extern "system" fn on_show(_: windows::Win32::UI::Accessibility::HWINEVEN
 /// A window starts to minimize: keep its last frame for the dock's hover preview.
 unsafe extern "system" fn on_minimize(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
     if obj == OBJID_WINDOW.0 && !h.0.is_null() {
-        wins::remember(h.0 as isize);
+        let hwnd = h.0 as isize;
+        tauri::async_runtime::spawn_blocking(move || wins::remember(hwnd));
     }
 }
 unsafe extern "system" fn on_foreground(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
@@ -479,9 +553,8 @@ fn set_autohide(app: AppHandle, mode: u8, rect: [f64; 4]) {
         let _ = GetWindowRect(own(), &mut wr);
     }
     let px = |v: f64| (v * sf).round() as i32;
-    *autohide::RECT_PX.lock().unwrap() = Some([wr.left + px(rect[0]), wr.top + px(rect[1]), wr.left + px(rect[2]), wr.top + px(rect[3])]);
-    autohide::MODE.store(mode, Ordering::SeqCst);
-    autohide::RESEND.store(true, Ordering::SeqCst);
+    *autohide::RECT_PX.lock().unwrap_or_else(|e| e.into_inner()) = Some([wr.left + px(rect[0]), wr.top + px(rect[1]), wr.left + px(rect[2]), wr.top + px(rect[3])]);
+    autohide::notify(mode);
 }
 fn apply_hit(app: &AppHandle, rects: &[[f64; 4]]) {
     use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_OR};
@@ -524,37 +597,61 @@ fn get_stats() -> sys::Stats {
 }
 #[tauri::command]
 async fn get_top(ram: bool) -> Vec<Value> {
-    sys::top(ram)
+    tauri::async_runtime::spawn_blocking(move || sys::top(ram)).await.unwrap_or_default()
 }
 #[tauri::command]
 async fn media_cmd(cmd: String) {
-    devices::mta();
-    devices::media_cmd(&cmd)
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        devices::mta();
+        devices::media_cmd(&cmd)
+    })
+    .await;
 }
 #[tauri::command]
 async fn media_get() -> Option<devices::Media> {
-    devices::mta();
-    devices::media()
+    tauri::async_runtime::spawn_blocking(|| {
+        devices::mta();
+        devices::media()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 #[tauri::command]
 async fn radios_get() -> devices::Radios {
-    devices::mta();
-    devices::radios()
+    tauri::async_runtime::spawn_blocking(|| {
+        devices::mta();
+        devices::radios()
+    })
+    .await
+    .unwrap_or_else(|_| devices::Radios { wifi: None, bluetooth: None })
 }
 #[tauri::command]
 async fn radio_set(kind: String, on: bool) -> bool {
-    devices::mta();
-    devices::set_radio(&kind, on)
+    tauri::async_runtime::spawn_blocking(move || {
+        devices::mta();
+        devices::set_radio(&kind, on)
+    })
+    .await
+    .unwrap_or(false)
 }
 #[tauri::command]
 async fn volume_get() -> Option<devices::Volume> {
-    devices::mta();
-    devices::volume()
+    tauri::async_runtime::spawn_blocking(|| {
+        devices::mta();
+        devices::volume()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 #[tauri::command]
 async fn volume_set(level: Option<f32>, muted: Option<bool>) {
-    devices::mta();
-    devices::set_volume(level, muted)
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        devices::mta();
+        devices::set_volume(level, muted)
+    })
+    .await;
 }
 #[tauri::command]
 fn screen_time() -> Value {
@@ -562,11 +659,11 @@ fn screen_time() -> Value {
 }
 #[tauri::command]
 async fn find_files(q: String) -> Vec<Value> {
-    sys::find_files(&q, 24)
+    tauri::async_runtime::spawn_blocking(move || sys::find_files(&q, 24)).await.unwrap_or_default()
 }
 #[tauri::command]
 async fn claude_usage() -> Result<Value, String> {
-    sys::claude_usage()
+    tauri::async_runtime::spawn_blocking(sys::claude_usage).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn claude_cli_usage() -> Result<String, String> {
@@ -582,7 +679,7 @@ fn claude_link_set(on: bool) -> Result<Value, String> {
 }
 #[tauri::command]
 async fn codex_usage() -> Result<Value, String> {
-    sys::codex_usage()
+    tauri::async_runtime::spawn_blocking(sys::codex_usage).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn antigravity_usage() -> Result<Value, String> {
@@ -590,7 +687,7 @@ async fn antigravity_usage() -> Result<Value, String> {
 }
 #[tauri::command]
 async fn http_text(url: String) -> Result<String, String> {
-    sys::http_text(&url)
+    tauri::async_runtime::spawn_blocking(move || sys::http_text(&url)).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 fn load_config() -> String {
@@ -599,22 +696,26 @@ fn load_config() -> String {
     ok("config.json").or_else(|| ok("config.bak")).unwrap_or_default()
 }
 #[tauri::command]
-fn save_config(text: String) -> Result<(), String> {
-    use std::io::Write;
-    if !serde_json::from_str::<Value>(&text).map(|v| v.is_object()).unwrap_or(false) {
-        return Err("invalid config".into());
-    }
-    let _g = CONFIG_LOCK.lock();
-    let (main, tmp) = (data("config.json"), data("config.json.tmp"));
-    if std::fs::read_to_string(&main).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some() {
-        let _ = std::fs::copy(&main, data("config.bak"));
-    }
-    // flushed to disk before the swap: a reboot right after a change must not lose it
-    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    drop(f);
-    std::fs::rename(&tmp, &main).map_err(|e| e.to_string())
+async fn save_config(text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        if !serde_json::from_str::<Value>(&text).map(|v| v.is_object()).unwrap_or(false) {
+            return Err("invalid config".into());
+        }
+        let _g = CONFIG_LOCK.lock();
+        let (main, tmp) = (data("config.json"), data("config.json.tmp"));
+        if std::fs::read_to_string(&main).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some() {
+            let _ = std::fs::copy(&main, data("config.bak"));
+        }
+        // flushed to disk before the swap: a reboot right after a change must not lose it
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::rename(&tmp, &main).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 fn notif_get() -> Value {
@@ -627,16 +728,20 @@ fn wallpaper_info() -> Value {
     json!({"path": p, "stamp": stamp})
 }
 #[tauri::command]
-fn recycle_bin(empty: bool) -> Value {
-    use windows::Win32::UI::Shell::*;
-    unsafe {
-        if empty {
-            let _ = SHEmptyRecycleBinW(HWND::default(), None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+async fn recycle_bin(empty: bool) -> Value {
+    tauri::async_runtime::spawn_blocking(move || {
+        use windows::Win32::UI::Shell::*;
+        unsafe {
+            if empty {
+                let _ = SHEmptyRecycleBinW(HWND::default(), None, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+            }
+            let mut q = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+            let _ = SHQueryRecycleBinW(None, &mut q);
+            json!({"items": q.i64NumItems, "bytes": q.i64Size})
         }
-        let mut q = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-        let _ = SHQueryRecycleBinW(None, &mut q);
-        json!({"items": q.i64NumItems, "bytes": q.i64Size})
-    }
+    })
+    .await
+    .unwrap_or_else(|_| json!({"items": 0, "bytes": 0}))
 }
 /// Explorer holds Run-key entries back until the desktop goes idle (often a minute or more), so
 /// the dock starts from a logon task for this user instead: no delay, normal priority, no time
@@ -753,7 +858,8 @@ fn quit(app: AppHandle) {
 async fn update_install(app: AppHandle, url: String, size: u64) -> Result<(), String> {
     const PREFIX: &str = "https://github.com/UmitKaradeniz/smartdock/releases/download/";
     let name = url.rsplit('/').next().unwrap_or("").to_string();
-    if !url.starts_with(PREFIX) || !name.ends_with("-setup.exe") || name.contains("..") {
+    let valid_name = name.ends_with("-setup.exe") && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !url.starts_with(PREFIX) || url.contains("..") || url.contains('\\') || url.contains('?') || url.contains('#') || !valid_name {
         return Err("bad url".into());
     }
     let dir = std::env::temp_dir().join("smartdock-update");
@@ -826,8 +932,13 @@ fn restart_if_replaced(app: AppHandle) -> bool {
         return false;
     }
     use std::os::windows::process::CommandExt;
-    let line = format!("/C ping -n 3 127.0.0.1 >nul & start \"\" \"{}\"", exe.display());
-    if std::process::Command::new("cmd").raw_arg(line).creation_flags(0x0800_0000).spawn().is_err() {
+    if std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Start-Sleep -Seconds 2; Start-Process -FilePath $env:SMARTDOCK_EXE"])
+        .env("SMARTDOCK_EXE", &exe)
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .is_err()
+    {
         return false;
     }
     app.exit(0);
@@ -835,6 +946,15 @@ fn restart_if_replaced(app: AppHandle) -> bool {
 }
 
 // ---------------- custom protocol: sd://icon, thumb, art, wall ----------------
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -842,8 +962,8 @@ fn decode(s: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'%' if i + 2 < b.len() => {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(v);
+                if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                    out.push((hi << 4) | lo);
                     i += 3;
                     continue;
                 }
@@ -857,6 +977,14 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn allowed_origin(origin: Option<&str>) -> &'static str {
+    match origin {
+        Some("https://tauri.localhost") => "https://tauri.localhost",
+        Some("tauri://localhost") => "tauri://localhost",
+        _ => "http://tauri.localhost",
+    }
+}
+
 fn query(uri: &str, key: &str) -> Option<String> {
     let q = uri.split_once('?')?.1;
     q.split('&').find_map(|kv| {
@@ -865,7 +993,12 @@ fn query(uri: &str, key: &str) -> Option<String> {
     })
 }
 
+#[cfg(test)]
 fn serve_video(path: &str, range: Option<&str>) -> Option<Response<Vec<u8>>> {
+    serve_video_with_origin(path, range, "http://tauri.localhost")
+}
+
+fn serve_video_with_origin(path: &str, range: Option<&str>, origin: &str) -> Option<Response<Vec<u8>>> {
     use std::io::{Read, Seek, SeekFrom};
     let ext = std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
     let mime = match ext.as_str() {
@@ -890,6 +1023,9 @@ fn serve_video(path: &str, range: Option<&str>) -> Option<Response<Vec<u8>>> {
         }
         let req_end = b.trim().parse::<u64>().ok();
         let end = req_end.unwrap_or(total - 1).min(start + CHUNK - 1).min(total - 1);
+        if end < start {
+            return None;
+        }
         let len = (end - start + 1) as usize;
         let mut buf = vec![0u8; len];
         f.seek(SeekFrom::Start(start)).ok()?;
@@ -900,7 +1036,7 @@ fn serve_video(path: &str, range: Option<&str>) -> Option<Response<Vec<u8>>> {
             .header("Accept-Ranges", "bytes")
             .header("Content-Range", format!("bytes {start}-{end}/{total}"))
             .header("Content-Length", len.to_string())
-            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Origin", origin)
             .body(buf)
             .ok();
     }
@@ -912,7 +1048,7 @@ fn serve_video(path: &str, range: Option<&str>) -> Option<Response<Vec<u8>>> {
             .header("Content-Type", mime)
             .header("Accept-Ranges", "bytes")
             .header("Content-Length", total.to_string())
-            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Origin", origin)
             .body(buf)
             .ok();
     }
@@ -926,26 +1062,29 @@ fn serve_video(path: &str, range: Option<&str>) -> Option<Response<Vec<u8>>> {
         .header("Accept-Ranges", "bytes")
         .header("Content-Range", format!("bytes 0-{end}/{total}"))
         .header("Content-Length", len.to_string())
-        .header("Access-Control-Allow-Origin", "*")
+        .header("Access-Control-Allow-Origin", origin)
         .body(buf)
         .ok()
 }
 
 fn capture_backdrop_bmp(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
-        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+        SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, SRCCOPY,
     };
     if w <= 0 || h <= 0 || w > 3840 || h > 400 {
         return None;
     }
+    // Live glass blurs + refracts the backdrop anyway; 0.5x cuts memory & copy bandwidth by 4x.
+    let dw = (w / 2).max(1);
+    let dh = (h / 2).max(1);
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.0.is_null() {
             return None;
         }
         let dst_dc = CreateCompatibleDC(screen_dc);
-        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        let bmp = CreateCompatibleBitmap(screen_dc, dw, dh);
         if dst_dc.0.is_null() || bmp.0.is_null() {
             if !bmp.0.is_null() { let _ = DeleteObject(bmp); }
             if !dst_dc.0.is_null() { let _ = DeleteDC(dst_dc); }
@@ -953,9 +1092,10 @@ fn capture_backdrop_bmp(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
             return None;
         }
         let old = SelectObject(dst_dc, bmp);
+        let _ = SetStretchBltMode(dst_dc, COLORONCOLOR);
         let mut out = None;
-        if BitBlt(dst_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY).is_ok() {
-            let px_len = (w as usize) * (h as usize) * 4;
+        if StretchBlt(dst_dc, 0, 0, dw, dh, screen_dc, x, y, w, h, SRCCOPY).as_bool() {
+            let px_len = (dw as usize) * (dh as usize) * 4;
             let file_size = (54 + px_len) as u32;
             let mut buf = vec![0u8; 54 + px_len];
             // 14-byte BITMAPFILEHEADER
@@ -965,15 +1105,15 @@ fn capture_backdrop_bmp(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
             buf[10..14].copy_from_slice(&54u32.to_le_bytes());
             // 40-byte BITMAPINFOHEADER (top-down 32bpp BGRA)
             buf[14..18].copy_from_slice(&40u32.to_le_bytes());
-            buf[18..22].copy_from_slice(&w.to_le_bytes());
-            buf[22..26].copy_from_slice(&(-h).to_le_bytes());
+            buf[18..22].copy_from_slice(&dw.to_le_bytes());
+            buf[22..26].copy_from_slice(&(-dh).to_le_bytes());
             buf[26..28].copy_from_slice(&1u16.to_le_bytes());
             buf[28..30].copy_from_slice(&32u16.to_le_bytes());
             let mut bi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
+                    biWidth: dw,
+                    biHeight: -dh,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -981,7 +1121,7 @@ fn capture_backdrop_bmp(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
                 },
                 ..Default::default()
             };
-            if GetDIBits(dst_dc, bmp, 0, h as u32, Some(buf[54..].as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS) != 0 {
+            if GetDIBits(dst_dc, bmp, 0, dh as u32, Some(buf[54..].as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS) != 0 {
                 out = Some(buf);
             }
         }
@@ -993,7 +1133,31 @@ fn capture_backdrop_bmp(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
     }
 }
 
-fn respond(uri: String, range: Option<String>) -> Response<Vec<u8>> {
+fn respond_cached(uri: &str, origin: &str) -> Option<Response<Vec<u8>>> {
+    let path = uri.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    let (b, t) = match path {
+        "icon" | "thumb" => {
+            let id = query(uri, "id").unwrap_or_default();
+            let s = query(uri, "s").and_then(|s| s.parse().ok()).unwrap_or(64);
+            (shellitems::cached_image(&id, s, path == "thumb")?, "image/png")
+        }
+        "art" => {
+            let a = devices::ART.lock().ok()?;
+            if a.1.is_empty() { return None; }
+            (a.1.clone(), "image/jpeg")
+        }
+        "tray" => (tray::png(&query(uri, "id").unwrap_or_default())?, "image/png"),
+        _ => return None,
+    };
+    Response::builder()
+        .header("Content-Type", t)
+        .header("Cache-Control", "max-age=86400")
+        .header("Access-Control-Allow-Origin", origin)
+        .body(b)
+        .ok()
+}
+
+fn respond(uri: String, range: Option<String>, origin: &'static str) -> Response<Vec<u8>> {
     let path = uri.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
     if path == "backdrop" {
         let x = query(&uri, "x").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
@@ -1004,11 +1168,11 @@ fn respond(uri: String, range: Option<String>) -> Response<Vec<u8>> {
             return Response::builder()
                 .header("Content-Type", "image/bmp")
                 .header("Cache-Control", "no-store")
-                .header("Access-Control-Allow-Origin", "*")
+                .header("Access-Control-Allow-Origin", origin)
                 .body(b)
                 .unwrap();
         }
-        return Response::builder().status(404).header("Access-Control-Allow-Origin", "*").body(Vec::new()).unwrap();
+        return Response::builder().status(404).header("Access-Control-Allow-Origin", origin).body(Vec::new()).unwrap();
     }
     if path == "winprev" {
         let hwnd = query(&uri, "hwnd").and_then(|s| s.parse::<isize>().ok()).unwrap_or(0);
@@ -1017,19 +1181,19 @@ fn respond(uri: String, range: Option<String>) -> Response<Vec<u8>> {
             return Response::builder()
                 .header("Content-Type", "image/png")
                 .header("Cache-Control", "no-store")
-                .header("Access-Control-Allow-Origin", "*")
+                .header("Access-Control-Allow-Origin", origin)
                 .body(b)
                 .unwrap();
         }
-        return Response::builder().status(404).header("Access-Control-Allow-Origin", "*").body(Vec::new()).unwrap();
+        return Response::builder().status(404).header("Access-Control-Allow-Origin", origin).body(Vec::new()).unwrap();
     }
     if path == "file" {
         if let Some(p) = query(&uri, "path") {
-            if let Some(res) = serve_video(&p, range.as_deref()) {
+            if let Some(res) = serve_video_with_origin(&p, range.as_deref(), origin) {
                 return res;
             }
         }
-        return Response::builder().status(404).header("Access-Control-Allow-Origin", "*").body(Vec::new()).unwrap();
+        return Response::builder().status(404).header("Access-Control-Allow-Origin", origin).body(Vec::new()).unwrap();
     }
     let body: Option<(Vec<u8>, &str)> = match path.as_str() {
         "icon" | "thumb" => {
@@ -1038,7 +1202,7 @@ fn respond(uri: String, range: Option<String>) -> Response<Vec<u8>> {
             shellitems::image(id, s, path == "thumb").map(|b| (b, "image/png"))
         }
         "art" => {
-            let a = devices::ART.lock().unwrap();
+            let a = devices::ART.lock().unwrap_or_else(|e| e.into_inner());
             (!a.1.is_empty()).then(|| (a.1.clone(), "image/jpeg"))
         }
         "tray" => tray::png(&query(&uri, "id").unwrap_or_default()).map(|b| (b, "image/png")),
@@ -1049,27 +1213,29 @@ fn respond(uri: String, range: Option<String>) -> Response<Vec<u8>> {
         Some((b, t)) => Response::builder()
             .header("Content-Type", t)
             .header("Cache-Control", "max-age=86400")
-            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Origin", origin)
             .body(b)
             .unwrap(),
-        None => Response::builder().status(404).header("Access-Control-Allow-Origin", "*").body(Vec::new()).unwrap(),
+        None => Response::builder().status(404).header("Access-Control-Allow-Origin", origin).body(Vec::new()).unwrap(),
     }
 }
 
 // ---------------- background watchers ----------------
 fn watchers(app: AppHandle) {
+    let _ = FS_WAKE.set((Mutex::new(false), std::sync::Condvar::new()));
     // windows + fullscreen + taskbar guard + screen time
     let a = app.clone();
     std::thread::spawn(move || {
-        let mut last = Value::Null;
+        let mut last: Option<(Vec<wins::Win>, isize, Vec<isize>)> = None;
         let mut n: u64 = 0;
         loop {
             std::thread::sleep(Duration::from_millis(600));
             n += 1;
-            let w = get_windows();
-            if w != last {
+            let snap = windows_snapshot();
+            if last.as_ref() != Some(&snap) {
+                let w = json!({"list": snap.0, "fg": snap.1, "flash": snap.2});
                 let _ = a.emit("wins", &w);
-                last = w;
+                last = Some(snap);
             }
             let fs = if wins::foreground() == OWN.load(Ordering::SeqCst) {
                 FS_HIDDEN.load(Ordering::SeqCst)
@@ -1079,6 +1245,7 @@ fn watchers(app: AppHandle) {
             if fs != FS_HIDDEN.load(Ordering::SeqCst) {
                 FS_HIDDEN.store(fs, Ordering::SeqCst);
                 REVEALED.store(false, Ordering::SeqCst);
+                fs_signal(fs);
                 unsafe {
                     let _ = ShowWindow(own(), if fs { SW_HIDE } else { SW_SHOWNOACTIVATE });
                 }
@@ -1095,11 +1262,17 @@ fn watchers(app: AppHandle) {
             if n % 5 == 0 && shell::idle_ms() < 120_000 {
                 let fg = wins::foreground();
                 if fg != OWN.load(Ordering::SeqCst) && fg != 0 {
-                    let mut pid = 0u32;
-                    unsafe {
-                        GetWindowThreadProcessId(HWND(fg as *mut _), Some(&mut pid));
-                    }
-                    sys::screen_tick(&wins::exe_of_pid(pid), 3);
+                    let exe = last
+                        .as_ref()
+                        .and_then(|(list, _, _)| list.iter().find(|w| w.hwnd == fg).map(|w| w.exe.clone()))
+                        .unwrap_or_else(|| {
+                            let mut pid = 0u32;
+                            unsafe {
+                                GetWindowThreadProcessId(HWND(fg as *mut _), Some(&mut pid));
+                            }
+                            wins::exe_of_pid(pid)
+                        });
+                    sys::screen_tick(&exe, 3);
                 }
             }
             if n % 100 == 0 {
@@ -1113,7 +1286,8 @@ fn watchers(app: AppHandle) {
     std::thread::spawn(move || {
         let mut last = claudelive::stamp();
         loop {
-            std::thread::sleep(Duration::from_secs(2));
+            // Back off to 10s when no Claude files exist yet; 2s when active
+            std::thread::sleep(Duration::from_secs(if last == 0 { 10 } else { 2 }));
             let t = claudelive::stamp();
             if t != last {
                 last = t;
@@ -1126,16 +1300,23 @@ fn watchers(app: AppHandle) {
     std::thread::spawn(move || {
         let mut edge_ticks: u8 = 0;
         loop {
-            let fs = FS_HIDDEN.load(Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(if fs { 35 } else { 300 }));
-            let Some([x, y, w, h]) = *TARGET.lock().unwrap() else {
+            if !FS_HIDDEN.load(Ordering::SeqCst) {
+                edge_ticks = 0;
+                if let Some((m, cv)) = FS_WAKE.get() {
+                    let g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    if !*g {
+                        drop(cv.wait(g));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            let Some([x, y, w, h]) = *TARGET.lock().unwrap_or_else(|e| e.into_inner()) else {
                 edge_ticks = 0;
                 continue;
             };
-            if !fs {
-                edge_ticks = 0;
-                continue;
-            }
             let mut pt = windows::Win32::Foundation::POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_err() || pt.x < x || pt.x >= x + w {
                 edge_ticks = 0;
@@ -1176,6 +1357,7 @@ fn watchers(app: AppHandle) {
         let mut last: Option<devices::Media> = None;
         loop {
             let m = devices::media();
+            let playing = m.as_ref().is_some_and(|x| x.playing);
             let changed = match (&m, &last) {
                 (Some(x), Some(y)) => x.title != y.title || x.playing != y.playing || x.art != y.art || (x.pos - y.pos).abs() > 3.0,
                 (None, None) => false,
@@ -1189,7 +1371,7 @@ fn watchers(app: AppHandle) {
             } else if last.is_some() {
                 last = None;
             }
-            std::thread::sleep(Duration::from_millis(1000));
+            std::thread::sleep(Duration::from_millis(if playing { 1000 } else { 3000 }));
         }
     });
     // unread notification counts per app (Windows notification center)
@@ -1200,13 +1382,13 @@ fn watchers(app: AppHandle) {
             let _ = a.emit("notifs", v);
         });
     });
-    // file index + wallpaper
+    // file index (wallpaper changes arrive via WM_SETTINGCHANGE; fallback check every 60s)
     let a = app.clone();
     std::thread::spawn(move || {
         let mut wall = String::new();
         let mut n = 0u64;
         loop {
-            if n % 90 == 0 {
+            if n % 15 == 0 {
                 sys::build_index();
             }
             let w = wallpaper_info().to_string();
@@ -1217,13 +1399,24 @@ fn watchers(app: AppHandle) {
                 wall = w;
             }
             n += 1;
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(60));
         }
     });
 }
 
 fn cleanup() {
-    shell::remove_appbar();
+    unsafe {
+        use windows::Win32::UI::Accessibility::{UnhookWinEvent, HWINEVENTHOOK};
+        for raw in HOOKS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(raw as *mut _));
+        }
+        let h = own();
+        if !h.0.is_null() {
+            let _ = windows::Win32::UI::Shell::RemoveWindowSubclass(h, Some(no_frame), 1);
+            let _ = DeregisterShellHookWindow(h);
+        }
+    }
+    shell::remove_appbar_nonblocking();
     if let Some(d) = DATA.get() {
         shell::restore_taskbar(&d.join("taskbar.state"));
         sys::screen_save(&d.join("screentime.json"));
@@ -1272,7 +1465,12 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol("sd", |_ctx, req, responder| {
             let uri = req.uri().to_string();
             let range = req.headers().get("range").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-            std::thread::spawn(move || responder.respond(respond(uri, range)));
+            let origin = allowed_origin(req.headers().get("origin").and_then(|v| v.to_str().ok()));
+            if let Some(res) = respond_cached(&uri, origin) {
+                responder.respond(res);
+                return;
+            }
+            tauri::async_runtime::spawn_blocking(move || responder.respond(respond(uri, range, origin)));
         })
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
@@ -1299,9 +1497,16 @@ fn main() {
             }
             unsafe {
                 use windows::Win32::UI::Accessibility::SetWinEventHook;
-                SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
-                SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-                SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None, Some(on_minimize), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+                for h in [
+                    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT),
+                    SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+                    SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None, Some(on_minimize), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+                ] {
+                    if !h.0.is_null() {
+                        hooks.push(h.0 as isize);
+                    }
+                }
             }
             let a = app.handle().clone();
             tray::start(move || {

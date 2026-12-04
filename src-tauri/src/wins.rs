@@ -140,9 +140,10 @@ pub fn list(own: isize) -> Vec<Win> {
     unsafe {
         let _ = EnumWindows(Some(collect), LPARAM(&mut hs as *mut _ as isize));
     }
-    let mut guard = META.lock().unwrap();
+    let mut guard = META.lock().unwrap_or_else(|e| e.into_inner());
     let meta = guard.get_or_insert_with(HashMap::new);
-    meta.retain(|k, _| hs.iter().any(|h| h.0 as isize == *k));
+    let alive: std::collections::HashSet<isize> = hs.iter().map(|h| h.0 as isize).collect();
+    meta.retain(|k, _| alive.contains(k));
     let mut out = Vec::new();
     for h in hs {
         let Some(other) = is_app_window(h, own) else { continue };
@@ -160,8 +161,8 @@ pub fn list(own: isize) -> Vec<Win> {
             if lower.ends_with("\\textinputhost.exe") || lower.ends_with("\\shellexperiencehost.exe") || lower.ends_with("\\smartdock.exe") {
                 continue;
             }
-            // a hung window would block the property store call; keep the AUMID we already have
-            if (e.3 < 8 || e.3 % 8 == 0) && !IsHungAppWindow(h).as_bool() {
+            // a hung window would block the property store call; stop re-querying once AUMID is known
+            if e.2.is_empty() && e.3 < 10 && !IsHungAppWindow(h).as_bool() {
                 e.2 = aumid_of(h, pid);
             }
             e.3 = e.3.wrapping_add(1);

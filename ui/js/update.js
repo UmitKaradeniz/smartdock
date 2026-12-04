@@ -26,6 +26,7 @@ function notesOf(body) {
   if (!out.length) out = lines.filter((l) => !l.startsWith('#')).map(clean);
   return out.filter(Boolean).slice(0, 8);
 }
+const safeGhUrl = (u) => typeof u === 'string' && u.startsWith(`https://github.com/${REPO}/`);
 const gh = (path) => fetch(`https://api.github.com/repos/${REPO}/${path}`, { headers: { Accept: 'application/vnd.github+json' } }).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); });
 
 async function check(manual = false) {
@@ -37,8 +38,8 @@ async function check(manual = false) {
     const j = await gh('releases/latest');
     set('updLast', Date.now());
     const had = update.latest?.tag;
-    const a = (j.assets || []).find((x) => /-setup\.exe$/i.test(x.name));
-    update.latest = j.tag_name && newer(j.tag_name, update.current)
+    const a = (j.assets || []).find((x) => /-setup\.exe$/i.test(x.name) && safeGhUrl(x.browser_download_url));
+    update.latest = j.tag_name && newer(j.tag_name, update.current) && safeGhUrl(j.html_url)
       ? { tag: j.tag_name, url: j.html_url, notes: notesOf(j.body), asset: a ? { url: a.browser_download_url, size: a.size } : null }
       : null;
     bus.emit('update', update.latest);
@@ -82,22 +83,28 @@ function showCard(kind, notes, asked = false) {
     root.querySelector('.notes').onclick = () => invoke('open_url', { url: kind === 'new' ? l.url : `https://github.com/${REPO}/releases/tag/v${update.current}` });
     const go = root.querySelector('.go');
     if (!go) return;
-    const draw = (p) => { go.disabled = true; go.style.setProperty('--p', p + '%'); go.classList.add('busy'); go.textContent = p < 100 ? `${$t('İndiriliyor')} %${p}` : $t('Kuruluyor…'); };
+    let off = null;
+    const draw = (p) => { if (!go.isConnected) return; go.disabled = true; go.style.setProperty('--p', p + '%'); go.classList.add('busy'); go.textContent = p < 100 ? `${$t('İndiriliyor')} %${p}` : $t('Kuruluyor…'); };
     if (installing) draw(0);
     go.onclick = async () => {
       // no installer in the release (or an unusual one): the release page instead
       if (!l.asset) { invoke('open_url', { url: l.url }); return close(); }
       installing = true;
       draw(0);
-      const off = await listen('update-progress', draw);
+      off = await listen('update-progress', draw);
       try { await invoke('update_install', { url: l.asset.url, size: l.asset.size }); }
       catch (e) {
-        installing = false; off();
-        go.disabled = false; go.classList.remove('busy'); go.textContent = $t('Şimdi güncelle');
+        installing = false;
+        if (go.isConnected) {
+          go.disabled = false; go.classList.remove('busy'); go.textContent = $t('Şimdi güncelle');
+        }
         toast($t('Güncelleme indirilemedi; sürüm sayfası açılıyor'), 'err');
         invoke('open_url', { url: l.url });
+      } finally {
+        off?.(); off = null;
       }
     };
+    return () => { off?.(); off = null; };
   });
 }
 

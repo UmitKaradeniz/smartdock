@@ -1,6 +1,6 @@
 // Smart Search: apps, files, math, conversions, time zones, widgets, and
 // "tell the dock" commands in any language (local parser first, free AI second).
-import { invoke, iconUrl, thumbUrl, SD, cfg, set, h, esc, pad2, blip, toast, peek, refresh, DAYS, MONTHS, bus } from './core.js';
+import { invoke, iconUrl, thumbUrl, SD, cfg, set, h, esc, blip, toast, peek, refresh, DAYS, MONTHS, bus } from './core.js';
 import { icon, wxIcon, wxKind, WX_TEXT } from './icons.js';
 import { openPanel, closePanel } from './panels.js';
 import { apps, launchApp } from './apps.js';
@@ -32,16 +32,18 @@ function calc(q) {
   if (!/\d/.test(s) || !/[+\-*/^%()]/.test(s.replace(/^-/, ''))) return null;
   if (!s.includes('.') ) s = s.replace(/,/g, '.');
   if (!/^[\d.+\-*/^%()episqrt]+$/i.test(s)) return null;
-  const v = evalMath(s.replace(/\^/g, '**').toLowerCase());
-  return isFinite(v) ? +v.toPrecision(12) : null;
+  try {
+    const v = evalMath(s.replace(/\^/g, '**').toLowerCase());
+    return isFinite(v) ? +v.toPrecision(12) : null;
+  } catch { return null; }
 }
 // A tiny parser instead of Function(): the page's CSP forbids evaluating text as code.
 // NaN for anything it cannot read completely.
 function evalMath(s) {
   const toks = s.match(/\*\*|sqrt|pi|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?|./g) || [];
-  let i = 0;
+  let i = 0, depth = 0;
   const eat = (t) => toks[i] === t && ++i > 0;
-  const group = () => { const v = sum(); return eat(')') ? v : NaN; };
+  const group = () => { if (++depth > 64) return NaN; const v = sum(); depth--; return eat(')') ? v : NaN; };
   const atom = () => {
     if (eat('(')) return group();
     if (eat('sqrt')) return eat('(') ? Math.sqrt(group()) : NaN;
@@ -73,7 +75,7 @@ function evalMath(s) {
 }
 
 // ---------- conversions ----------
-const CUR = { usd: 'USD', dolar: 'USD', dollar: 'USD', dollars: 'USD', $: 'USD', eur: 'EUR', euro: 'EUR', avro: 'EUR', '€': 'EUR', tl: 'TRY', try: 'TRY', lira: 'TRY', '₺': 'TRY', gbp: 'GBP', sterlin: 'GBP', pound: 'GBP', '£': 'GBP', jpy: 'JPY', yen: 'JPY', chf: 'CHF', frank: 'CHF', cad: 'CAD', aud: 'AUD', cny: 'CNY', yuan: 'CNY', rub: 'RUB', ruble: 'RUB', ruble: 'RUB', inr: 'INR', rupee: 'INR', brl: 'BRL', real: 'BRL', uzs: 'UZS', som: 'UZS', sar: 'SAR', aed: 'AED', krw: 'KRW', won: 'KRW', sek: 'SEK', nok: 'NOK', pln: 'PLN', mxn: 'MXN' };
+const CUR = { usd: 'USD', dolar: 'USD', dollar: 'USD', dollars: 'USD', $: 'USD', eur: 'EUR', euro: 'EUR', avro: 'EUR', '€': 'EUR', tl: 'TRY', try: 'TRY', lira: 'TRY', '₺': 'TRY', gbp: 'GBP', sterlin: 'GBP', pound: 'GBP', '£': 'GBP', jpy: 'JPY', yen: 'JPY', chf: 'CHF', frank: 'CHF', cad: 'CAD', aud: 'AUD', cny: 'CNY', yuan: 'CNY', rub: 'RUB', ruble: 'RUB', inr: 'INR', rupee: 'INR', brl: 'BRL', real: 'BRL', uzs: 'UZS', som: 'UZS', sar: 'SAR', aed: 'AED', krw: 'KRW', won: 'KRW', sek: 'SEK', nok: 'NOK', pln: 'PLN', mxn: 'MXN' };
 const UNITS = {
   km: ['len', 1000], m: ['len', 1], metre: ['len', 1], meter: ['len', 1], cm: ['len', 0.01], mm: ['len', 0.001], mi: ['len', 1609.344], mile: ['len', 1609.344], miles: ['len', 1609.344], mil: ['len', 1609.344], ft: ['len', 0.3048], feet: ['len', 0.3048], foot: ['len', 0.3048], in: ['len', 0.0254], inch: ['len', 0.0254], inç: ['len', 0.0254], yd: ['len', 0.9144],
   kg: ['mass', 1], g: ['mass', 0.001], gram: ['mass', 0.001], lb: ['mass', 0.45359237], lbs: ['mass', 0.45359237], pound: ['mass', 0.45359237], oz: ['mass', 0.0283495], ton: ['mass', 1000],
@@ -85,9 +87,11 @@ const UNITS = {
 const toC = (v, u) => (u.includes('f') ? ((v - 32) * 5) / 9 : u === 'k' ? v - 273.15 : v);
 const fromC = (v, u) => (u.includes('f') ? (v * 9) / 5 + 32 : u === 'k' ? v + 273.15 : v);
 async function convert(q) {
-  const m = /^([\d.,]+)\s*([a-zа-я$€£₺°/]+)\s*(?:to|in|into|=|->|→|kaç|ne kadar|eder|to\s)?\s*([a-z$€£₺°/]+)?\s*(?:kaç|eder|ne kadar)?\??$/i.exec(q.trim().toLowerCase());
+  const m = /^([\d.,]+)\s*([a-zçğıöşüа-я$€£₺°/]+)\s*(?:to|in|into|=|->|→|kaç|ne kadar|eder|to\s)?\s*([a-zçğıöşüа-я$€£₺°/]+)?\s*(?:kaç|eder|ne kadar)?\??$/i.exec(q.trim().toLowerCase());
   if (!m) return null;
-  const v = parseFloat(m[1].replace(',', '.'));
+  const rawNum = m[1].includes('.') && m[1].includes(',') ? m[1].replace(/,/g, '') : m[1].replace(/,(?=\d{3}(?:\D|$))/g, '').replace(',', '.');
+  const v = parseFloat(rawNum);
+  if (!Number.isFinite(v)) return null;
   let [a, b] = [m[2], m[3] || ''];
   if (CUR[a]) {
     const A = CUR[a], B = CUR[b] || (A === 'TRY' ? 'USD' : 'TRY');
@@ -124,8 +128,10 @@ async function zone(q) {
   const d = new Date();
   const t = new Intl.DateTimeFormat(LOCALE, { hour: '2-digit', minute: '2-digit', hour12: !cfg.clock24, timeZone: tz }).format(d);
   const there = new Date(d.toLocaleString('en-US', { timeZone: tz }));
-  const diff = Math.round((there - new Date(d.toLocaleString('en-US'))) / 36e5);
-  return { a: t, q: `${name[0].toUpperCase() + name.slice(1)} · ${DAYS[there.getDay()]} ${there.getDate()} ${MONTHS[there.getMonth()].slice(0, 3)} · ${diff >= 0 ? '+' : ''}${diff} ${$t('sa fark')}`, copy: t, ic: 'zone' };
+  const diffMin = Math.round((there - new Date(d.toLocaleString('en-US'))) / 6e4);
+  const diffH = Math.trunc(diffMin / 60), remM = Math.abs(diffMin % 60);
+  const diffStr = remM ? `${diffMin >= 0 ? '+' : '-'}${Math.abs(diffH)}:${String(remM).padStart(2, '0')}` : `${diffH >= 0 ? '+' : ''}${diffH}`;
+  return { a: t, q: `${name[0].toUpperCase() + name.slice(1)} · ${DAYS[there.getDay()]} ${there.getDate()} ${MONTHS[there.getMonth()].slice(0, 3)} · ${diffStr} ${$t('sa fark')}`, copy: t, ic: 'zone' };
 }
 
 // ---------- fuzzy app match ----------
@@ -160,29 +166,29 @@ const SIZES = ['S', 'M', 'L'];
 export async function exec(a) {
   const v = a.value;
   switch (a.do) {
-    case 'volume': await invoke('volume_set', { level: Math.max(0, Math.min(100, +v)) / 100 }); refresh('volume'); return `${$t('Ses')}: ${Math.round(+v)}%`;
+    case 'volume': { const n = +v; if (!Number.isFinite(n)) return null; const c = Math.max(0, Math.min(100, n)); await invoke('volume_set', { level: c / 100 }); refresh('volume'); return `${$t('Ses')}: ${Math.round(c)}%`; }
     case 'mute': await invoke('volume_set', { muted: v !== false }); refresh('volume'); return v === false ? $t('Ses açıldı') : $t('Ses kapatıldı');
     case 'accent': { const c = COLORS[String(v).toLowerCase()] || (/^#[0-9a-f]{6}$/i.test(v) ? v : null); if (!c) return null; set('accent', c); return `${$t('Vurgu rengi')}: ${v}`; }
     case 'theme': if (!['midnight', 'black', 'white', 'glass', 'ios'].includes(v)) return null; set('theme', v); return `${$t('Tema')}: ${{ midnight: $t('Gece'), black: $t('Siyah'), white: $t('Beyaz'), glass: $t('Sıvı Cam'), ios: 'iOS Cam' }[v]}`;
-    case 'radius': set('radius', Math.max(0, Math.min(100, +v))); return `${$t('Köşe yarıçapı')}: ${Math.round(+v)}%`;
+    case 'radius': { const n = +v; if (!Number.isFinite(n)) return null; const c = Math.max(0, Math.min(100, n)); set('radius', c); return `${$t('Köşe yarıçapı')}: ${Math.round(c)}%`; }
     case 'position': if (!['top', 'bottom'].includes(v)) return null; set('position', v); return v === 'top' ? $t('Dock üstte') : $t('Dock altta');
     case 'size': { let s = String(v).toUpperCase(); if (s === '+') s = SIZES[Math.min(2, SIZES.indexOf(cfg.size) + 1)]; if (s === '-') s = SIZES[Math.max(0, SIZES.indexOf(cfg.size) - 1)]; if (!SIZES.includes(s)) return null; set('size', s); return `${$t('Boyut')}: ${s}`; }
     case 'clock24': set('clock24', !!v); return v ? $t('24 saat biçimi açık') : $t('12 saat biçimi');
     case 'seconds': set('seconds', !!v); return v ? $t('Saniyeler görünür') : $t('Saniyeler gizli');
     case 'magnify': set('magnify', !!v); return v ? $t('Büyütme açık') : $t('Büyütme kapalı');
     case 'wifi': case 'bluetooth': { const ok = await invoke('radio_set', { kind: a.do, on: !!v }); refresh('radios'); return ok ? `${a.do === 'wifi' ? $t('Wi-Fi') : $t('Bluetooth')} ${v ? $t('açık') : $t('kapalı')}` : null; }
-    case 'timer': timerStart(+v); if (!cfg.items.includes('timer')) set('items', [...cfg.items, 'timer']); return `${+v} ${$t('dk zamanlayıcı başladı')}`;
+    case 'timer': { const n = +v; if (!Number.isFinite(n) || n <= 0 || n > 1440) return null; timerStart(n); if (!cfg.items.includes('timer')) set('items', [...cfg.items, 'timer']); return `${n} ${$t('dk zamanlayıcı başladı')}`; }
     case 'todo': set('todos', [{ text: String(v), done: false, at: Date.now() }, ...cfg.todos]); return `${$t('Görev eklendi')}: ${v}`;
     case 'note': set('notes', (cfg.notes ? cfg.notes + '\n' : '') + v); return $t('Nota eklendi');
     case 'open_app': { const x = findApps(String(v), 1)[0]; if (!x) return null; launchApp(x); return `${x.name} ${$t('açılıyor')}`; }
     case 'add_widget': case 'remove_widget': {
       const id = W[v] ? v : Object.values(W).find((w) => w.name.toLowerCase().includes(String(v).toLowerCase()))?.id;
       if (!id) return null;
-      if (a.do === 'add_widget') { if (!cfg.items.includes(id)) set('items', [...cfg.items, id]); return `${W[id].name} dock'a eklendi`; }
+      if (a.do === 'add_widget') { if (!cfg.items.includes(id)) set('items', [...cfg.items, id]); return `${W[id].name} ${$t("dock'a eklendi")}`; }
       set('items', cfg.items.filter((x) => x !== id)); return `${W[id].name} ${$t('kaldırıldı')}`;
     }
     case 'web': invoke('open_url', { url: 'https://www.google.com/search?q=' + encodeURIComponent(v) }); return `${$t('Web\'de aranıyor')}: ${v}`;
-    case 'event': if (!v?.title || !v?.date) return null; addEvent({ title: v.title, date: v.date, time: v.time || '', repeat: v.repeat || 'none', color: cfg.accent }); return `${$t('Takvime eklendi')}: ${v.title}`;
+    case 'event': if (!v?.title || typeof v.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v.date)) return null; addEvent({ title: String(v.title), date: v.date, time: typeof v.time === 'string' ? v.time : '', repeat: v.repeat || 'none', color: cfg.accent }); return `${$t('Takvime eklendi')}: ${v.title}`;
     case 'lock': invoke('lock_pc'); return $t('Kilitleniyor');
     case 'collapse': bus.emit('collapse', v !== false); return v === false ? $t('Dock açıldı') : $t('Dock katlandı');
     case 'taskbar': set('hideTaskbar', !v); return v ? $t('Windows görev çubuğu geri geldi') : $t('Görev çubuğu gizlendi');
@@ -238,8 +244,10 @@ const AI_SYS = `You control a Windows dock app called smartdock. The user writes
 Allowed actions (use only these "do" values):
 volume(value 0-100), mute(value bool), accent(value: one of pink,red,orange,yellow,green,teal,cyan,blue,purple,mint,lime,gold,gray or #rrggbb), theme(value midnight|black|white|glass|ios), radius(value 0-100 percent corner rounding), position(value top|bottom), size(value S|M|L|+|-), clock24(value bool), seconds(value bool), magnify(value bool), wifi(value bool), bluetooth(value bool), timer(value minutes), todo(value text), note(value text), open_app(value app name), add_widget(value widget id), remove_widget(value widget id), event(value {"title","date":"YYYY-MM-DD","time":"HH:MM"}), web(value search query), lock, taskbar(value bool: true = bring Windows taskbar back), answer(value short plain-text answer when the user just asks a question).
 Widget ids: WIDGETS. Today is TODAY. If nothing fits, use answer or web.`;
-async function askAI(q) {
+async function askAI(q, outerSignal) {
   const ctl = new AbortController();
+  const onAbort = () => ctl.abort();
+  outerSignal?.addEventListener('abort', onAbort, { once: true });
   const t = setTimeout(() => ctl.abort(), 20000);
   try {
     const sys = AI_SYS.replace('WIDGETS', Object.keys(W).join(',')).replace('TODAY', new Date().toISOString().slice(0, 16));
@@ -251,7 +259,7 @@ async function askAI(q) {
     const txt = j.choices?.[0]?.message?.content || '';
     const m = txt.match(/\{[\s\S]*\}/);
     return m ? JSON.parse(m[0]) : null;
-  } finally { clearTimeout(t); }
+  } finally { clearTimeout(t); outerSignal?.removeEventListener('abort', onAbort); }
 }
 
 // ---------- panel ----------
@@ -265,40 +273,84 @@ export function openSearch(anchor, preset = '') {
   openPanel('search', anchor, { w: 420, h: 520, cls: 'sp' }, (root, close) => {
     root.innerHTML = `<div class="results scroll grow"></div><div class="inbar">${icon('search', 16)}<input placeholder="${$t('Her dilde yaz - ya da dock\'a ne yapacağını söyle')}" spellcheck="false"><span class="lang">TR</span></div>`;
     const res = root.querySelector('.results'), inp = root.querySelector('input'), lang = root.querySelector('.lang');
-    let items = [], sel = 0, seq = 0, done = null;
+    let items = [], rows = [], sel = 0, seq = 0, done = null, curExtra = null, curAnswerCopy = null, pvEl = null, pvPath = null, asyncT = 0, aiCtl = null;
+    const SENSITIVE_AI = new Set(['open_app', 'lock', 'wifi', 'bluetooth', 'taskbar', 'web']);
+
+    const syncPreview = () => {
+      const selIt = items[sel];
+      const nextPath = selIt?.preview || null;
+      if (nextPath === pvPath) return;
+      pvPath = nextPath;
+      if (pvEl) { pvEl.remove(); pvEl = null; }
+      if (!nextPath) return;
+      if (selIt.previewKind === 'vid') {
+        const pv = h('div', { class: 'preview' });
+        const vid = h('video', {
+          src: `${SD}/file?path=${encodeURIComponent(nextPath)}`,
+          poster: thumbUrl(nextPath, 512),
+          controls: '',
+          muted: '',
+          playsinline: '',
+          preload: 'metadata',
+        });
+        vid.onerror = () => { pv.replaceChildren(h('img', { src: thumbUrl(nextPath, 512), alt: '' })); };
+        pv.append(vid);
+        pvEl = pv;
+      } else {
+        pvEl = h('div', { class: 'preview' }, h('img', { src: thumbUrl(nextPath, 512), alt: '' }));
+      }
+      const firstRow = res.querySelector('.sect, .li');
+      if (firstRow) res.insertBefore(pvEl, firstRow);
+      else res.append(pvEl);
+    };
+
+    const setSel = (next, scroll = false) => {
+      const minSel = curAnswerCopy ? -1 : 0;
+      if (next === sel || next < minSel || next >= items.length) return;
+      const prevRow = rows[sel];
+      if (prevRow) {
+        prevRow.classList.remove('sel');
+        prevRow.querySelector('.hint')?.remove();
+      }
+      sel = next;
+      const curRow = rows[sel];
+      if (curRow) {
+        curRow.classList.add('sel');
+        if (items[sel]?.hint) curRow.append(h('span', { class: 'hint' }, items[sel].hint));
+        if (scroll) curRow.scrollIntoView({ block: 'nearest' });
+      }
+      syncPreview();
+    };
 
     const renderList = (q, extra) => {
+      if (extra !== undefined) curExtra = extra;
       res.innerHTML = '';
+      rows = [];
+      pvEl = null;
+      pvPath = null;
       if (done) res.append(h('div', { class: 'done-line', html: `${icon('check', 16)}<span>${esc(done)}</span>` }));
-      if (extra) res.append(extra);
-      const selIt = items[sel];
-      if (selIt?.preview) {
-        if (selIt.previewKind === 'vid') {
-          const pv = h('div', { class: 'preview' });
-          const vid = h('video', {
-            src: `${SD}/file?path=${encodeURIComponent(selIt.preview)}`,
-            poster: thumbUrl(selIt.preview, 512),
-            controls: '',
-            muted: '',
-            playsinline: '',
-            preload: 'metadata',
-          });
-          vid.onerror = () => { pv.innerHTML = `<img src="${thumbUrl(selIt.preview, 512)}">`; };
-          pv.append(vid);
-          res.append(pv);
-        } else {
-          res.append(h('div', { class: 'preview', html: `<img src="${thumbUrl(selIt.preview, 512)}">` }));
-        }
-      }
+      if (curExtra) res.append(curExtra);
       let lastSect = '';
       items.forEach((it, i) => {
         if (it.sect && it.sect !== lastSect) { res.append(h('div', { class: 'sect' }, it.sect)); lastSect = it.sect; }
-        const row = h('div', { class: 'li' + (i === sel ? ' sel' : ''), onmouseenter: () => { if (sel !== i) { sel = i; renderList(q, extra); } }, onclick: () => run(it) });
-        row.innerHTML = `<div class="ico">${it.img ? `<img src="${it.img}">` : icon(it.ic || 'spark', 15)}</div><div class="grow stack"><span class="t1">${esc(it.t1)}</span>${it.t2 ? `<span class="t2">${esc(it.t2)}</span>` : ''}</div>${i === sel && it.hint ? `<span class="hint">${it.hint}</span>` : ''}`;
+        const ico = h('div', { class: 'ico' });
+        if (it.img) {
+          const im = h('img', { src: it.img, alt: '' });
+          im.onerror = () => { ico.innerHTML = icon(it.ic || 'file', 15); };
+          ico.append(im);
+        } else {
+          ico.innerHTML = icon(it.ic || 'spark', 15);
+        }
+        const body = h('div', { class: 'grow stack' }, h('span', { class: 't1' }, it.t1));
+        if (it.t2) body.append(h('span', { class: 't2' }, it.t2));
+        const row = h('div', { class: 'li' + (i === sel ? ' sel' : ''), onmouseenter: () => setSel(i, false), onclick: () => run(it) }, ico, body);
+        if (i === sel && it.hint) row.append(h('span', { class: 'hint' }, it.hint));
         if (it.path) row.oncontextmenu = (e) => { e.preventDefault(); invoke('reveal', { path: it.path }); close(); };
+        rows.push(row);
         res.append(row);
       });
-      res.querySelector('.li.sel')?.scrollIntoView({ block: 'nearest' });
+      syncPreview();
+      rows[sel]?.scrollIntoView({ block: 'nearest' });
     };
 
     const empty = () => {
@@ -350,7 +402,8 @@ export function openSearch(anchor, preset = '') {
       const webRow = { sect: $t('Web'), t1: `${$t('Web\'de ara')}: “${q}”`, t2: $t('Ctrl+Enter her yerden'), ic: 'web', hint: $t('Ara'), run: () => { exec({ do: 'web', value: q }); remember(q, $t('Web araması')); close(); } };
       const answerEl = () => {
         if (!answer) return null;
-        const el = h('div', { class: 'answer', html: `<div class="ico" style="width:34px;height:34px;border-radius:9px;display:flex;align-items:center;justify-content:center;background:var(--panel-2)">${answer.wx ? wxIcon(answer.wx, 30) : icon(answer.ic || 'math', 18)}</div><div class="grow stack"><span class="a">${esc(answer.a)}</span><span class="q">${esc(answer.q)}</span></div>${answer.copy ? `<span class="hint mut">${$t('Enter kopyalar')}</span>` : ''}` });
+        const copyNow = answer.copy ? () => { blip('ok'); navigator.clipboard.writeText(answer.copy); toast($t('Kopyalandı')); close(); } : null;
+        const el = h('div', { class: 'answer' + (copyNow ? ' clickable' : ''), onclick: copyNow || undefined, html: `<div class="ico" style="width:34px;height:34px;border-radius:9px;display:flex;align-items:center;justify-content:center;background:var(--panel-2);color:var(--accent)">${answer.wx ? wxIcon(answer.wx, 30) : icon(answer.ic || 'math', 18)}</div><div class="grow stack"><span class="a">${esc(answer.a)}</span><span class="q">${esc(answer.q)}</span></div>${answer.copy ? `<span class="hint">${$t('Enter kopyalar')}</span>` : ''}` });
         return el;
       };
       const finish = () => {
@@ -358,24 +411,28 @@ export function openSearch(anchor, preset = '') {
         items = [...out];
         if (askRow) items.push(askRow);
         items.push(webRow);
-        if (answer?.copy) items.unshift({ t1: $t('Sonucu kopyala'), t2: answer.a, ic: 'check', hint: 'Enter', run: () => { navigator.clipboard.writeText(answer.copy); toast($t('Kopyalandı')); close(); } });
-        sel = Math.min(sel, items.length - 1);
+        curAnswerCopy = answer?.copy || null;
+        sel = answer?.copy ? -1 : Math.min(sel < 0 ? 0 : sel, items.length - 1);
         if (!answer && !local && !out.length && askRow) sel = items.indexOf(askRow);
         renderList(q, answerEl());
       };
       sel = 0;
       finish();
-      // async sources
-      const [conv, tz, files] = await Promise.all([convert(q).catch(() => null), zone(q).catch(() => null), q.length >= 2 ? invoke('find_files', { q }).catch(() => []) : []]);
-      if (my !== seq) return;
-      if (conv) answer = { ...conv, ic: 'fx' };
-      else if (tz) answer = tz;
-      for (const f of files.slice(0, 8)) {
-        const name = f.path.split('\\').pop();
-        const isImg = IMG.test(name), isVid = VID.test(name);
-        out.push({ sect: $t('Dosyalar'), t1: name, t2: f.path.replace(/\\[^\\]+$/, '').replace(/^C:\\Users\\[^\\]+/i, '~'), img: isImg || isVid ? thumbUrl(f.path, 64) : iconUrl(f.path, 48), ic: f.dir ? 'folder' : 'file', path: f.path, preview: isImg || isVid ? f.path : null, previewKind: isVid ? 'vid' : isImg ? 'img' : null, hint: $t('Aç · sağ tık: konum'), run: () => { invoke('open_path', { path: f.path }); remember(q, name); close(); } });
-      }
-      finish();
+      clearTimeout(asyncT);
+      // Debounce async filesystem & network lookups so rapid typing stays instant
+      asyncT = setTimeout(async () => {
+        if (my !== seq) return;
+        const [conv, tz, files] = await Promise.all([convert(q).catch(() => null), zone(q).catch(() => null), q.length >= 2 ? invoke('find_files', { q }).catch(() => []) : []]);
+        if (my !== seq) return;
+        if (conv) answer = { ...conv, ic: 'fx' };
+        else if (tz) answer = tz;
+        for (const f of files.slice(0, 8)) {
+          const name = f.path.split('\\').pop();
+          const isImg = IMG.test(name), isVid = VID.test(name);
+          out.push({ sect: $t('Dosyalar'), t1: name, t2: f.path.replace(/\\[^\\]+$/, '').replace(/^C:\\Users\\[^\\]+/i, '~'), img: isImg || isVid ? thumbUrl(f.path, 64) : iconUrl(f.path, 48), ic: f.dir ? 'folder' : 'file', path: f.path, preview: isImg || isVid ? f.path : null, previewKind: isVid ? 'vid' : isImg ? 'img' : null, hint: $t('Aç · sağ tık: konum'), run: () => { invoke('open_path', { path: f.path }); remember(q, name); close(); } });
+        }
+        finish();
+      }, 140);
     };
 
     // once, before the first question leaves the computer
@@ -393,10 +450,12 @@ export function openSearch(anchor, preset = '') {
     const ai = async (q) => {
       if (!cfg.aiOk) return askFirst(q);
       const my = ++seq;
+      aiCtl?.abort();
+      aiCtl = new AbortController();
       res.innerHTML = '';
       res.append(h('div', { class: 'li sel', html: `<div class="spin"></div><span class="t1">“${esc(q)}” ${$t('anlaşılıyor...')}</span>` }));
       try {
-        const r = await askAI(q);
+        const r = await askAI(q, aiCtl.signal);
         if (my !== seq) return;
         if (!r) throw new Error($t('boş'));
         if (r.lang) lang.textContent = String(r.lang).toUpperCase().slice(0, 5);
@@ -409,6 +468,21 @@ export function openSearch(anchor, preset = '') {
           remember(q, String(ans.value).slice(0, 60));
           return;
         }
+        // Sensitive actions from an external AI require explicit confirmation (Enter / click)
+        if (acts.some((a) => SENSITIVE_AI.has(a.do))) {
+          done = null;
+          items = acts.map((a) => ({
+            sect: $t('Yapay zeka'),
+            t1: describe(a),
+            t2: $t('Hemen uygula'),
+            ic: 'spark',
+            hint: 'Enter',
+            run: () => doActions(q, [a], true),
+          }));
+          sel = 0;
+          renderList(q, null);
+          return;
+        }
         await doActions(q, acts, true);
       } catch (e) {
         if (my !== seq) return;
@@ -419,12 +493,13 @@ export function openSearch(anchor, preset = '') {
 
     inp.oninput = () => update();
     inp.onkeydown = (e) => {
-      if (e.key === 'ArrowDown') { e.preventDefault(); sel = Math.min(items.length - 1, sel + 1); renderList(inp.value.trim()); }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); sel = Math.max(0, sel - 1); renderList(inp.value.trim()); }
+      if (e.key === 'ArrowDown') { e.preventDefault(); setSel(Math.min(items.length - 1, sel + 1), true); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); setSel(Math.max(curAnswerCopy ? -1 : 0, sel - 1), true); }
       else if (e.key === 'Enter') {
         e.preventDefault();
         const q = inp.value.trim();
         if (e.ctrlKey && q) { exec({ do: 'web', value: q }); close(); return; }
+        if (sel === -1 && curAnswerCopy) { blip('ok'); navigator.clipboard.writeText(curAnswerCopy); toast($t('Kopyalandı')); close(); return; }
         const it = items[sel];
         if (it) run(it);
         else if (q && cfg.ai) ai(q);
@@ -433,6 +508,7 @@ export function openSearch(anchor, preset = '') {
     inp.value = preset;
     update();
     setTimeout(() => inp.focus(), 20);
+    return () => { ++seq; clearTimeout(asyncT); aiCtl?.abort(); };
   });
 }
 
@@ -446,4 +522,3 @@ function describe(a) {
 }
 
 bus.on('hotkey', () => openSearch());
-void pad2;

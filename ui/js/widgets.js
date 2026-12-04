@@ -64,7 +64,7 @@ def('clock', $t('Saat & Takvim'), 'core', 'clock', $t('Saat ve tarih; tıklayın
   el.innerHTML = `<div class="t"><span class="hm"></span><small class="sec"></small><small class="ampm"></small></div><div class="d"></div>`;
   const hm = el.querySelector('.hm'), sec = el.querySelector('.sec'), ampm = el.querySelector('.ampm'), dt = el.querySelector('.d');
   let pHm = '', pSec = null, pAm = null, pDt = '';
-  return onTick((d) => {
+  const draw = (d) => {
     const t = timeStr(d, cfg.seconds);
     if (t.main !== pHm) { hm.textContent = pHm = t.main; }
     const sVal = t.sec ? `:${t.sec}` : '';
@@ -72,7 +72,9 @@ def('clock', $t('Saat & Takvim'), 'core', 'clock', $t('Saat ve tarih; tıklayın
     if (t.ampm !== pAm) { ampm.textContent = pAm = t.ampm; ampm.style.display = t.ampm ? '' : 'none'; }
     const dVal = `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()].slice(0, 3)}`;
     if (dVal !== pDt) { dt.textContent = pDt = dVal; }
-  });
+  };
+  const a = onTick(draw), b = bus.on('clock-cfg', () => draw(new Date()));
+  return () => { a(); b(); };
 });
 
 // =============== time ===============
@@ -81,7 +83,7 @@ def('flipclock', $t('Flip Saat'), 'time', 'clock', $t('Kartları çevrilen büy�
   el.innerHTML = '<div class="flip"><b></b><b></b><b class="gap"></b><b></b></div>';
   const bs = [...el.querySelectorAll('.flip b')];
   let prev = '';
-  return onTick((d) => {
+  const draw = (d) => {
     const s = timeStr(d).main.replace(':', '').padStart(4, ' ');
     if (s === prev) return;
     for (let i = 0; i < 4; i++) {
@@ -95,7 +97,9 @@ def('flipclock', $t('Flip Saat'), 'time', 'clock', $t('Kartları çevrilen büy�
       }
     }
     prev = s;
-  });
+  };
+  const a = onTick(draw), b = bus.on('clock-cfg', () => draw(new Date()));
+  return () => { a(); b(); };
 });
 
 def('analog', $t('Analog Saat'), 'time', 'clock', $t('Sade analog kadran.'), (el) => {
@@ -103,34 +107,73 @@ def('analog', $t('Analog Saat'), 'time', 'clock', $t('Sade analog kadran.'), (el
   hov(el, () => openCalendar(el));
   el.innerHTML = `<svg width="38" height="38" viewBox="0 0 40 40"><circle cx="20" cy="20" r="18.5" fill="var(--tile)" stroke="var(--line)"/><g stroke="var(--fg3)" stroke-width="1.4" stroke-linecap="round">${[...Array(12)].map((_, i) => `<line x1="20" y1="3.5" x2="20" y2="${i % 3 ? 5 : 6.5}" transform="rotate(${i * 30} 20 20)"/>`).join('')}</g><line class="hh" x1="20" y1="20" x2="20" y2="11" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round"/><line class="mm" x1="20" y1="20" x2="20" y2="6.5" stroke="var(--fg)" stroke-width="1.7" stroke-linecap="round"/><line class="ss" x1="20" y1="23" x2="20" y2="5" stroke="var(--accent)" stroke-width="1" stroke-linecap="round"/><circle cx="20" cy="20" r="1.6" fill="var(--accent)"/></svg>`;
   const [hh, mm, ss] = ['.hh', '.mm', '.ss'].map((s) => el.querySelector(s));
+  let lastMin = -1;
   return onTick((d) => {
-    const s = d.getSeconds(), m = d.getMinutes() + s / 60, hr = (d.getHours() % 12) + m / 60;
-    hh.setAttribute('transform', `rotate(${hr * 30} 20 20)`);
-    mm.setAttribute('transform', `rotate(${m * 6} 20 20)`);
+    const s = d.getSeconds(), min = d.getMinutes();
+    if (min !== lastMin) {
+      lastMin = min;
+      const hr = (d.getHours() % 12) + min / 60;
+      hh.setAttribute('transform', `rotate(${(hr * 30).toFixed(1)} 20 20)`);
+      mm.setAttribute('transform', `rotate(${(min * 6).toFixed(1)} 20 20)`);
+    }
     ss.setAttribute('transform', `rotate(${s * 6} 20 20)`);
   });
 });
 
 def('worldclocks', $t('Dünya Saatleri'), 'time', 'zone', $t('Seçtiğin şehirlerin saati yan yana.'), (el) => {
-  const fmt = (tz, d) => new Intl.DateTimeFormat(LOCALE, { hour: '2-digit', minute: '2-digit', hour12: !cfg.clock24, timeZone: tz }).format(d);
   const city = (tz) => tz.split('/').pop().replace(/_/g, ' ').slice(0, 9);
   hov(el, () => openCalendar(el));
-  return onTick((d) => {
-    el.innerHTML = cfg.zones.slice(0, 4).map((tz) => `<div class="stack"><span class="sub">${esc(city(tz))}</span><span class="lbl" style="font-size:13px">${fmt(tz, d)}</span></div>`).join('');
-  });
+  let zKey = '', fmts = [], lbls = [], lastMin = -1;
+  const rebuild = () => {
+    const zs = cfg.zones.slice(0, 4);
+    zKey = zs.join('|') + '|' + cfg.clock24;
+    fmts = zs.map((tz) => new Intl.DateTimeFormat(LOCALE, { hour: '2-digit', minute: '2-digit', hour12: !cfg.clock24, timeZone: tz }));
+    const frag = document.createDocumentFragment();
+    lbls = zs.map((tz) => {
+      const l = h('span', { class: 'lbl', style: { fontSize: '13px' } });
+      frag.append(h('div', { class: 'stack' }, h('span', { class: 'sub' }, city(tz)), l));
+      return l;
+    });
+    const bx = el.querySelector(':scope > .badge-x');
+    el.replaceChildren(frag);
+    if (bx) el.append(bx);
+    lastMin = -1;
+  };
+  const draw = (d) => {
+    const zk = cfg.zones.slice(0, 4).join('|') + '|' + cfg.clock24;
+    if (zk !== zKey) rebuild();
+    const min = d.getMinutes() + d.getHours() * 60;
+    if (min === lastMin) return;
+    lastMin = min;
+    for (let i = 0; i < fmts.length; i++) lbls[i].textContent = fmts[i].format(d);
+  };
+  const a = onTick(draw), b = bus.on('clock-cfg', () => draw(new Date())), c = bus.on('cfg:zones', () => draw(new Date()));
+  return () => { a(); b(); c(); };
 });
 
 def('dayprogress', $t('Gün İlerlemesi'), 'time', 'chart', $t('Gün, hafta, ay ve yılın yüzde kaçı geçti.'), (el) => {
   hov(el, () => openCalendar(el));
+  let lastKey = '', bars = [], vals = [];
+  const initDom = () => {
+    const mk = (labels) => `<div class="ubars" style="grid-template-columns:auto 56px auto">${labels.map((k) => `<span class="k">${k}</span><div class="bar"><i></i></div><span class="v"></span>`).join('')}</div>`;
+    el.innerHTML = mk([$t('Gün'), $t('Hafta')]) + mk([$t('Ay'), $t('Yıl')]);
+    bars = [...el.querySelectorAll('.bar > i')];
+    vals = [...el.querySelectorAll('.v')];
+  };
+  initDom();
   return onTick((d) => {
+    if (lastKey && d.getSeconds() !== 0) return;
     const day = ((d.getHours() * 60 + d.getMinutes()) / 1440) * 100;
     const wk = ((((d.getDay() + 6) % 7) * 1440 + d.getHours() * 60 + d.getMinutes()) / 10080) * 100;
     const dim = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
     const mo = ((d.getDate() - 1 + day / 100) / dim) * 100;
     const y0 = new Date(d.getFullYear(), 0, 1), y1 = new Date(d.getFullYear() + 1, 0, 1);
     const yr = ((d - y0) / (y1 - y0)) * 100;
-    if (d.getSeconds() % 10 && el.childElementCount) return;
-    el.innerHTML = `<div class="ubars" style="grid-template-columns:auto 56px auto">${[[$t('Gün'), day], [$t('Hafta'), wk], [$t('Ay'), mo], [$t('Yıl'), yr]].slice(0, 2).map(([k, v]) => `<span class="k">${k}</span><div class="bar"><i style="width:${v}%"></i></div><span class="v">${Math.floor(v)}%</span>`).join('')}</div><div class="ubars" style="grid-template-columns:auto 56px auto">${[[$t('Ay'), mo], [$t('Yıl'), yr]].map(([k, v]) => `<span class="k">${k}</span><div class="bar"><i style="width:${v}%"></i></div><span class="v">${Math.floor(v)}%</span>`).join('')}</div>`;
+    const ps = [day, wk, mo, yr];
+    const key = ps.map((v) => Math.floor(v)).join('|');
+    if (key === lastKey) return;
+    lastKey = key;
+    ps.forEach((v, i) => { bars[i].style.width = v.toFixed(1) + '%'; vals[i].textContent = Math.floor(v) + '%'; });
   });
 });
 
@@ -354,11 +397,21 @@ def('network', $t('Ağ'), 'sys', 'net', $t('Anlık indirme / yükleme hızı.'),
 def('battery', $t('Pil Halkası'), 'sys', 'battery', $t('Pil yüzdesi ve şarj durumu.'), (el) => {
   el.classList.add('bare');
   hov(el, () => invoke('open_url', { url: 'ms-settings:batterysaver' }));
+  const C = 2 * Math.PI * ((34 - 3.4) / 2);
+  el.innerHTML = `<div style="position:relative;width:34px;height:34px">${ringSvg(0, 34, 'var(--fg)', 3.4)}<span class="bv" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700"></span></div>`;
+  const arc = el.querySelectorAll('circle')[1], bv = el.querySelector('.bv');
+  let lastKey = '';
   return use('stats', (s) => {
     if (!s) return;
     const b = s.battery ?? 100;
+    const key = `${s.battery}|${!!s.charging}`;
+    if (key === lastKey) return;
+    lastKey = key;
     const col = b < 20 ? 'var(--bad)' : s.charging ? 'var(--good)' : 'var(--fg)';
-    el.innerHTML = `<div style="position:relative;width:34px;height:34px">${ringSvg(b, 34, col, 3.4)}<span style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700">${s.battery == null ? icon('bolt', 13) : b}</span></div>`;
+    arc.setAttribute('stroke', col);
+    arc.setAttribute('stroke-dashoffset', String(C * (1 - Math.min(1, b / 100))));
+    if (s.battery == null) bv.innerHTML = icon('bolt', 13);
+    else bv.textContent = String(b);
     el.title = s.battery == null ? $t('Pil yok (masaüstü)') : `${b}% ${s.charging ? $t('· şarj oluyor') : ''}`;
   });
 });
@@ -381,7 +434,7 @@ function openTop(anchor, ram) {
       if (ram) {
         const p = (s.ram_used / s.ram_total) * 100;
         now.innerHTML = `${(s.ram_used / 1073741824).toFixed(1)}<small>/ ${Math.round(s.ram_total / 1073741824)} GB</small>`;
-        gr.innerHTML = `${meter(p, p > 85 ? 'bad' : '')}<div class="between sub faint"><span>${Math.round(p)}% ${$t('kullanılan')}</span><span>${fmtBytes(s.ram_total - s.ram_used)} ${$t('boş')}</span></div>`;
+        gr.innerHTML = `${meter(p, p > 85 ? 'bad' : '')}<div class="between sub faint"><span>${Math.round(p)}% ${$t('kullanılan')}</span><span>${fmtBytes(s.ram_total - s.ram_used)} ${LOCALE.startsWith('tr') ? 'boş' : 'free'}</span></div>`;
       } else {
         now.innerHTML = `${Math.round(s.cpu)}<small>%</small>`;
         gr.innerHTML = `${chartBox(52, area(hist.cpu, 298, 100, 51, 49, 'var(--accent)', 0.18))}<div class="between sub faint"><span>${spanText(hist.cpu.length)}</span><span>${$t('Şimdi')}</span></div>`;
@@ -411,9 +464,10 @@ function ringTile(id, name, ic, desc, pick, panelRam) {
   def(id, name, 'sys', ic, desc, (el) => {
     el.classList.add('bare', 'w-ring');
     hov(el, () => openTop(el, panelRam));
-    el.innerHTML = `<div class="rw"><b></b></div>`;
+    const C = 2 * Math.PI * ((40 - 3.6) / 2);
+    el.innerHTML = `<div class="rw">${ringSvg(0, 40, 'var(--accent)', 3.6)}<b></b></div>`;
     el.title = name;
-    const rw = el.firstChild, b = rw.querySelector('b');
+    const arc = el.querySelectorAll('circle')[1], b = el.querySelector('b');
     let last = -1;
     return use('stats', (s) => {
       if (!s) return;
@@ -421,8 +475,8 @@ function ringTile(id, name, ic, desc, pick, panelRam) {
       if (p === last) return;
       last = p;
       const col = p >= 85 ? 'var(--bad)' : p >= 65 ? 'var(--warn)' : 'var(--accent)';
-      rw.querySelector('svg')?.remove();
-      rw.insertAdjacentHTML('afterbegin', ringSvg(p, 40, col, 3.6));
+      arc.setAttribute('stroke', col);
+      arc.setAttribute('stroke-dashoffset', String(C * (1 - Math.min(1, p / 100))));
       b.textContent = p;
     });
   });
@@ -462,8 +516,9 @@ def('gpu', 'GPU', 'sys', 'gpu', $t('Ekran kartı yükü, ekran belleği ve mini 
 def('gpuring', $t('GPU Halkası'), 'sys', 'gpu', $t('Ekran kartı yükü halka olarak; tıkla, ayrıntılar.'), (el) => {
   el.classList.add('bare', 'w-ring');
   hov(el, () => openGpu(el));
-  el.innerHTML = `<div class="rw"><b></b></div>`;
-  const rw = el.firstChild, b = rw.querySelector('b');
+  const C = 2 * Math.PI * ((40 - 3.6) / 2);
+  el.innerHTML = `<div class="rw">${ringSvg(0, 40, 'var(--accent)', 3.6)}<b></b></div>`;
+  const arc = el.querySelectorAll('circle')[1], b = el.querySelector('b');
   let last = -1;
   return use('gpu', (g) => {
     if (!g) return;
@@ -472,8 +527,8 @@ def('gpuring', $t('GPU Halkası'), 'sys', 'gpu', $t('Ekran kartı yükü halka o
     if (p === last) return;
     last = p;
     const col = p >= 85 ? 'var(--bad)' : p >= 65 ? 'var(--warn)' : 'var(--accent)';
-    rw.querySelector('svg')?.remove();
-    rw.insertAdjacentHTML('afterbegin', ringSvg(p, 40, col, 3.6));
+    arc.setAttribute('stroke', col);
+    arc.setAttribute('stroke-dashoffset', String(C * (1 - Math.min(1, p / 100))));
     b.textContent = p;
   });
 });
@@ -570,7 +625,6 @@ def('toggles', $t('Hızlı Ayarlar'), 'sys', 'wifi', $t('Wi-Fi, Bluetooth, ses v
       },
     })));
   });
-  let r = {};
   const flip = async (kind, btn) => {
     blip();
     const on = !btn.classList.contains('on');
@@ -588,12 +642,18 @@ def('toggles', $t('Hızlı Ayarlar'), 'sys', 'wifi', $t('Wi-Fi, Bluetooth, ses v
   vl.onclick = () => openVolume(vl);
   // volume: the level is a ring around the speaker; while the wheel turns, the number shows instead
   const R = 13, C = 2 * Math.PI * R;
+  vl.innerHTML = `<svg class="vring" viewBox="0 0 30 30"><circle cx="15" cy="15" r="${R}" class="trk"/><circle cx="15" cy="15" r="${R}" class="arc" stroke-dasharray="0 ${C.toFixed(1)}"/></svg><span class="vic">${icon('vol', 14)}</span>`;
+  const vArc = vl.querySelector('.arc'), vIc = vl.querySelector('.vic');
+  let lastVolKey = '';
   const drawVol = (v) => {
     const p = v.muted ? 0 : v.level, pct = Math.round(v.level * 100);
-    vl.innerHTML = `<svg class="vring" viewBox="0 0 30 30"><circle cx="15" cy="15" r="${R}" class="trk"/><circle cx="15" cy="15" r="${R}" class="arc" stroke-dasharray="${(p * C).toFixed(1)} ${C.toFixed(1)}"/></svg>` +
-      (v.wheel ? `<b class="vnum">${pct}</b>` : icon(v.muted || v.level === 0 ? 'mute' : 'vol', 14));
+    const key = `${pct}|${!!v.muted}|${!!v.wheel}`;
+    if (key === lastVolKey) return;
+    lastVolKey = key;
+    vArc.setAttribute('stroke-dasharray', `${(p * C).toFixed(1)} ${C.toFixed(1)}`);
+    vIc.innerHTML = v.wheel ? `<b class="vnum">${pct}</b>` : icon(v.muted || v.level === 0 ? 'mute' : 'vol', 14);
     vl.classList.toggle('muted', !!v.muted);
-    vl.title = v.muted ? $t('Ses kapalı · tıkla') : `${$t('Ses %')}${pct} · ${$t('tekerlekle ayarla')}`;
+    vl.title = v.muted ? $t('Ses kapalı · tıkla') : `${LOCALE.startsWith('tr') ? `Ses %${pct}` : `Volume ${pct}%`} · ${$t('tekerlekle ayarla')}`;
   };
   wheelVolume(vl, drawVol);
   const a = use('radios', (x) => {
@@ -619,7 +679,7 @@ def('toggles', $t('Hızlı Ayarlar'), 'sys', 'wifi', $t('Wi-Fi, Bluetooth, ses v
     const st = plug ? (p >= 100 ? 'full' : 'chg') : p <= 10 ? 'crit' : p <= 20 ? 'low' : 'ok';
     bat.dataset.st = st;
     bat.innerHTML = batGlyph(p, plug) + `<b class="bnum">${p}%</b>`;
-    bat.title = `${$t('Pil')} %${p} · ${plug ? (p >= 100 ? $t('dolu, prizde') : $t('şarj oluyor')) : $t('pilde')}`;
+    bat.title = `${LOCALE.startsWith('tr') ? `${$t('Pil')} %${p}` : `${$t('Pil')} ${p}%`} · ${plug ? (p >= 100 ? $t('dolu, prizde') : $t('şarj oluyor')) : $t('pilde')}`;
   });
   const c = bus.on('cfg:toggles', shown);
   shown();
@@ -690,8 +750,17 @@ async function openVolume(anchor) {
 }
 def('volume', $t('Ses Seviyesi'), 'sys', 'vol', $t('Ana ses seviyesi; tıkla ve kaydır.'), (el) => {
   hov(el, () => openVolume(el));
+  el.innerHTML = `<span class="vic">${icon('vol', 16)}</span><div class="bar" style="width:60px"><i style="width:0%;background:var(--fg)"></i></div><span class="lbl" style="min-width:3ch;text-align:right">0</span>`;
+  const vic = el.querySelector('.vic'), bar = el.querySelector('.bar > i'), lbl = el.querySelector('.lbl');
+  let lastKey = '';
   const draw = (v) => {
-    el.innerHTML = `${icon(v.muted ? 'mute' : 'vol', 16)}<div class="bar" style="width:60px"><i style="width:${v.muted ? 0 : v.level * 100}%;background:var(--fg)"></i></div><span class="lbl" style="min-width:3ch;text-align:right">${Math.round(v.level * 100)}</span>`;
+    const pct = Math.round(v.level * 100), muted = !!v.muted;
+    const key = `${pct}|${muted}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    vic.innerHTML = icon(muted ? 'mute' : 'vol', 16);
+    bar.style.width = (muted ? 0 : pct) + '%';
+    lbl.textContent = String(pct);
   };
   wheelVolume(el, draw);
   return use('volume', (v) => { if (v && wheelLvl == null) draw(v); });
@@ -807,7 +876,7 @@ function openQuick(anchor) {
       const state = h('small', {}, kind === 'link' ? $t('Ayarlar') : '');
       const main = h('button', { class: 'qt-main' }, h('span', { class: 'qi', html: icon(ic, 15) }), h('span', { class: 'qt-text' }, h('b', {}, label), state));
       const tile = h('div', { class: 'qt' }, main);
-      const paint = (on) => { tile.classList.toggle('on', on); main.setAttribute('aria-pressed', on); state.textContent = on ? $t('Açık') : $t('Kapalı'); };
+      const paint = (on) => { tile.classList.toggle('on', on); main.setAttribute('aria-pressed', on); state.textContent = on ? (LOCALE.startsWith('tr') ? 'Açık' : 'On') : $t('Kapalı'); };
       if (kind === 'more') tile.append(h('button', { class: 'ibtn', title: k === 'wifi' ? $t('Ağlar') : $t('Cihazlar'), html: icon('chevr', 14), onclick: () => (k === 'wifi' ? openWifi : openBluetooth)(anchor) }));
       if (kind === 'link') tile.append(h('span', { class: 'faint qt-ext', html: icon('external', 12) }));
       main.onclick = async () => {
@@ -1006,22 +1075,23 @@ def('storage', $t('Depolama'), 'sys', 'disk', $t('C: sürücüsünde kalan yer; 
     el.innerHTML = `${ringSvg(p, 28, p > 90 ? 'var(--bad)' : p > 75 ? 'var(--warn)' : 'var(--accent)')}<div class="stack"><span class="sub">${$t('Depolama')}</span><span class="lbl n">${fmtBytes(d.free)} ${$t('boş alan')}</span></div>`;
   });
 });
+let savedStorageParts = null;
 function openStorage(anchor) {
   openPanel('storage', anchor, { w: 340, h: 420, cls: 'flat' }, (root, close) => {
     root.innerHTML = `<div class="ph-head"><div class="title">${$t('Depolama')}</div><span class="sub faint cap"></span><div class="grow"></div><button class="ibtn x">${icon('close', 15)}</button></div>
       <div class="ph-body"><div class="big-num fr">–</div><div class="sbar"></div></div><div class="ph-body fill scan"></div>
-      <div class="pft"><button class="tbtn go">${$t('İçini tara')} · ~20 ${$t('sn')}</button><div class="grow"></div><button class="tbtn quiet pc">${$t('Bu Bilgisayar')}${icon('external', 12)}</button></div>`;
+      <div class="pft"><button class="tbtn go">${savedStorageParts ? $t('Yeniden tara') : `${$t('İçini tara')} · ~20 ${$t('sn')}`}</button><div class="grow"></div><button class="tbtn quiet pc">${$t('Bu Bilgisayar')}${icon('external', 12)}</button></div>`;
     root.querySelector('.x').onclick = close;
     root.querySelector('.pc').onclick = () => { blip(); invoke('open_path', { path: 'shell:MyComputerFolder' }); close(); };
     const scan = root.querySelector('.scan'), go = root.querySelector('.go');
-    let d = null, parts = null;
+    let d = null, parts = savedStorageParts;
     const row = (col, name, bytes) => `<div class="prow"><b class="sdot" style="background:${col}"></b><span>${esc(name)}</span><b>${fmtBytes(bytes)}</b></div>`;
     const paint = () => {
       if (!d?.total) return;
       const used = d.total - d.free;
       root.querySelector('.cap').textContent = `${d.drive} · ${fmtBytes(d.total)}`;
       const [num, unit] = fmtBytes(d.free).split(' ');
-      root.querySelector('.fr').innerHTML = `${num}<small>${unit} ${$t('boş')}</small>`;
+      root.querySelector('.fr').innerHTML = `${num}<small>${unit} ${LOCALE.startsWith('tr') ? 'boş' : 'free'}</small>`;
       const top = parts ? parts.slice(0, 7) : [];
       const segs = parts ? [...top, { name: $t('Diğer'), bytes: Math.max(0, used - top.reduce((a, x) => a + x.bytes, 0)) }] : [{ name: $t('Kullanılan'), bytes: used }];
       const col = (i) => (parts ? STOR_COL[i] : 'var(--accent)');
@@ -1034,10 +1104,11 @@ function openStorage(anchor) {
       go.disabled = true;
       go.innerHTML = `<span class="spin"></span>${$t('Taranıyor…')}`;
       const r = await invoke('storage_scan').catch((e) => { toast($t(String(e)), 'err'); return null; });
+      if (r) savedStorageParts = r.parts || [];
       if (!root.isConnected) return;
       go.disabled = false;
       go.textContent = $t('Yeniden tara');
-      if (r) parts = r.parts || [];
+      if (r) parts = savedStorageParts;
       paint();
     };
     return use('storage', (x) => { d = x; paint(); });
@@ -1100,13 +1171,29 @@ function openTemp(anchor) {
     };
     root.querySelector('.x').onclick = close;
     const kv = (k, v, cls = '') => `<div class="kv"><span>${k}</span><b class="${cls}">${v}</b></div>`;
-    // the 60° and 80° bands are the same limits tState names, so the line reads without a legend
+    // the 60° and 80° dashed limits + gradient temperature line + live end dot
     const curve = (vals) => {
       if (vals.length < 2) return `<div class="empty"><span class="sub">${$t('Veri toplanıyor…')}</span></div>`;
       const W = 378, H = 104, lo = Math.min(40, ...vals) - 2, hi = Math.max(88, ...vals) + 2;
       const y = (v) => H - ((v - lo) / (hi - lo)) * H;
-      const pts = vals.map((v, i) => `${((i / (vals.length - 1)) * W).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
-      return `<svg viewBox="0 0 408 ${H}" width="100%" height="${H}"><rect width="${W}" height="${y(80)}" fill="var(--bad)" opacity=".12"/><rect y="${y(80)}" width="${W}" height="${y(60) - y(80)}" fill="var(--warn)" opacity=".09"/>${[80, 60, 40].map((v) => `<text x="386" y="${y(v) + 3}">${v}°</text>`).join('')}<polyline points="${pts}" fill="none" stroke="var(--fg)" stroke-width="1.7" stroke-linejoin="round"/></svg>`;
+      const coords = vals.map((v, i) => [((i / (vals.length - 1)) * W), y(v)]);
+      const pts = coords.map(([cx, cy]) => `${cx.toFixed(1)},${cy.toFixed(1)}`).join(' ');
+      const areaD = `M0,${H} L${coords.map(([cx, cy]) => `${cx.toFixed(1)},${cy.toFixed(1)}`).join(' L')} L${W},${H} Z`;
+      const last = vals[vals.length - 1], [lx, ly] = coords[coords.length - 1];
+      const endCol = last >= 80 ? 'var(--bad)' : last >= 60 ? 'var(--warn)' : 'var(--good)';
+      return `<svg viewBox="0 0 408 ${H}" width="100%" height="${H}">
+        <defs>
+          <linearGradient id="tFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${endCol}" stop-opacity=".28"/><stop offset="100%" stop-color="${endCol}" stop-opacity="0"/></linearGradient>
+          <linearGradient id="tLine" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="var(--accent)"/><stop offset="100%" stop-color="${endCol}"/></linearGradient>
+        </defs>
+        <line x1="0" y1="${y(80).toFixed(1)}" x2="${W}" y2="${y(80).toFixed(1)}" stroke="var(--bad)" stroke-opacity=".35" stroke-dasharray="3 4"/>
+        <line x1="0" y1="${y(60).toFixed(1)}" x2="${W}" y2="${y(60).toFixed(1)}" stroke="var(--warn)" stroke-opacity=".35" stroke-dasharray="3 4"/>
+        ${[80, 60, 40].map((v) => `<text x="386" y="${y(v) + 3}">${v}°</text>`).join('')}
+        <path d="${areaD}" fill="url(#tFill)"/>
+        <polyline points="${pts}" fill="none" stroke="url(#tLine)" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round"/>
+        <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="6" fill="${endCol}" class="pulse-ring" style="transform-box:fill-box;transform-origin:center"/>
+        <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="3.1" fill="${endCol}" stroke="#fff" stroke-width="1.2"/>
+      </svg>`;
     };
     const a = use('temps', (t) => {
       if (!t) return;
@@ -1132,32 +1219,38 @@ function openTemp(anchor) {
 // =============== media & weather ===============
 def('nowplaying', $t('Şimdi Çalıyor'), 'media', 'play', $t('Çalan şarkı, kapak rengi ve kontroller.'), (el) => {
   el.classList.add('w-np');
-  el.innerHTML = `<div class="art"></div><div class="stack grow"><span class="lbl marquee"></span><span class="sub marquee"></span></div><button class="ctl p">${icon('prev', 13)}</button><button class="ctl pp">${icon('play', 14)}</button><button class="ctl n">${icon('next', 13)}</button><div class="prog"><i></i></div>`;
+  el.innerHTML = `<div class="art"></div><div class="stack grow"><div class="np-row"><span class="lbl marquee"></span><span class="eq" aria-hidden="true"><i></i><i></i><i></i></span></div><span class="sub marquee"></span></div><button class="ctl p">${icon('prev', 13)}</button><button class="ctl pp">${icon('play', 14)}</button><button class="ctl n">${icon('next', 13)}</button><div class="prog"><i></i></div>`;
   const art = el.querySelector('.art'), [t1, t2] = el.querySelectorAll('.marquee'), pp = el.querySelector('.pp'), prog = el.querySelector('.prog i');
-  const cmd = (c) => (e) => { e.stopPropagation(); blip(); invoke('media_cmd', { cmd: c }); if (c === 'toggle' && m) { m.playing = !m.playing; pp.innerHTML = icon(m.playing ? 'pause' : 'play', 14); } };
+  const cmd = (c) => (e) => { e.stopPropagation(); blip(); invoke('media_cmd', { cmd: c }); if (c === 'toggle' && m) { m.playing = !m.playing; el.classList.toggle('paused', !m.playing); pp.innerHTML = icon(m.playing ? 'pause' : 'play', 14); } };
   el.querySelector('.p').onclick = cmd('prev');
   el.querySelector('.n').onclick = cmd('next');
   pp.onclick = cmd('toggle');
   el.onclick = () => m && openMedia(el);
-  let m = null, at = 0, lastArt = 0;
+  let m = null, at = 0, lastArt = 0, lastProg = '';
+  const setProg = (frac) => {
+    const f = Math.max(0, Math.min(1, frac)).toFixed(3);
+    if (f !== lastProg) { lastProg = f; prog.style.width = '100%'; prog.style.transformOrigin = 'left'; prog.style.transform = `scaleX(${f})`; }
+  };
   const off = use('media', (x) => {
     m = x; at = Date.now();
     el.classList.toggle('idle', !m);
-    if (!m) { t1.textContent = $t('Sessiz'); t2.textContent = $t('Bir şey çal'); art.style.backgroundImage = ''; art.innerHTML = icon('play', 14); pp.innerHTML = icon('play', 14); el.style.removeProperty('--np1'); el.style.removeProperty('--np2'); return; }
+    el.classList.toggle('paused', !m?.playing);
+    if (!m) { t1.textContent = $t('Sessiz'); t2.textContent = $t('Bir şey çal'); art.style.backgroundImage = ''; art.innerHTML = icon('play', 14); pp.innerHTML = icon('play', 14); el.style.removeProperty('--np1'); el.style.removeProperty('--np2'); setProg(0); return; }
     art.innerHTML = '';
     t1.textContent = m.title; t2.textContent = m.artist || m.app.split('!').pop();
     pp.innerHTML = icon(m.playing ? 'pause' : 'play', 14);
+    setProg(m.dur ? m.pos / m.dur : 0);
     if (m.art !== lastArt) {
-      lastArt = m.art;
-      const url = `${SD}/art?k=${m.art}`;
+      const artId = lastArt = m.art;
+      const url = `${SD}/art?k=${artId}`;
       art.style.backgroundImage = `url("${url}")`;
-      tintFrom(url).then(([a, b]) => { el.style.setProperty('--np1', a); el.style.setProperty('--np2', b); });
+      tintFrom(url).then(([a, b]) => { if (lastArt === artId && el.isConnected) { el.style.setProperty('--np1', a); el.style.setProperty('--np2', b); } });
     }
   });
   const t = onTick(() => {
-    if (!m || !m.dur) return (prog.style.width = '0');
-    const pos = m.pos + (m.playing ? (Date.now() - at) / 1000 : 0);
-    prog.style.width = Math.min(100, (pos / m.dur) * 100) + '%';
+    if (!m || !m.dur || !m.playing) return;
+    const pos = m.pos + (Date.now() - at) / 1000;
+    setProg(pos / m.dur);
   });
   return () => { off(); t(); };
 });
@@ -1201,7 +1294,7 @@ function openMedia(anchor) {
       if (!m) return;
       const url = `${SD}/art?k=${m.art}`;
       cv.style.backgroundImage = `url("${url}")`;
-      if (m.art !== lastArt) { lastArt = m.art; tintFrom(url).then(([c]) => box.style.setProperty('--np', c)); }
+      if (m.art !== lastArt) { const artId = lastArt = m.art; tintFrom(url).then(([c]) => { if (lastArt === artId && box.isConnected) box.style.setProperty('--np', c); }); }
       t1.textContent = m.title; t2.textContent = m.artist; pp.innerHTML = icon(m.playing ? 'pause' : 'play', 22);
       tick();
     });
@@ -1228,9 +1321,11 @@ def('weather', $t('Hava Durumu'), 'media', 'sun', $t('Şehrin hava durumu; tıkl
 def('hourly', $t('Saatlik Tahmin'), 'media', 'sun', $t('Önümüzdeki saatlerin sıcaklığı.'), (el) => {
   hov(el, () => openWeather(el));
   return use('weather', (w) => {
-    if (!w) return;
-    const i0 = w.hourly.time.findIndex((t) => new Date(t) > new Date()) - 1;
-    el.innerHTML = [0, 1, 2, 3, 4].map((k) => { const i = Math.max(0, i0) + k * 2; return `<div class="stack" style="align-items:center;gap:0"><span class="sub">${k ? pad2(new Date(w.hourly.time[i]).getHours()) : $t('Şimdi')}</span>${wxIcon(wxKind(w.hourly.weather_code[i], w.hourly.is_day[i]), 18)}<span class="lbl">${Math.round(w.hourly.temperature_2m[i])}°</span></div>`; }).join('');
+    if (!w?.hourly?.time?.length) return;
+    const len = w.hourly.time.length;
+    const found = w.hourly.time.findIndex((t) => new Date(t) > new Date());
+    const i0 = Math.max(0, Math.min(len - 1, (found < 0 ? len - 1 : found) - 1));
+    el.innerHTML = [0, 1, 2, 3, 4].map((k) => { const i = Math.min(len - 1, i0 + k * 2); return `<div class="stack" style="align-items:center;gap:0"><span class="sub">${k ? pad2(new Date(w.hourly.time[i]).getHours()) : $t('Şimdi')}</span>${wxIcon(wxKind(w.hourly.weather_code[i], w.hourly.is_day[i]), 18)}<span class="lbl">${Math.round(w.hourly.temperature_2m[i])}°</span></div>`; }).join('');
   });
 });
 def('sun', $t('Gün Doğumu & Batımı'), 'media', 'sunrise', $t('Bugün güneş ne zaman doğup batıyor.'), (el) => {
@@ -1244,20 +1339,25 @@ def('sun', $t('Gün Doğumu & Batımı'), 'media', 'sunrise', $t('Bugün güneş
 // temperature to colour, cold blue through green and amber to red, for the weekly range bars
 const tempColor = (c) => `hsl(${Math.round(Math.max(0, Math.min(215, 215 - ((c + 2) / 34) * 205)))} 78% 62%)`;
 function openWeather(anchor) {
-  openPanel('weather', anchor, { w: 330, h: 446, cls: 'flat' }, (root) => use('weather', (w) => {
-    if (!w) return;
-    const c = w.current;
-    const i0 = Math.max(0, w.hourly.time.findIndex((t) => new Date(t) > new Date()) - 1);
+  openPanel('weather', anchor, { w: 330, h: 446, cls: 'flat wx-panel' }, (root) => use('weather', (w) => {
+    if (!w?.hourly?.time?.length) return;
+    const c = w.current, hLen = w.hourly.time.length;
+    root.classList.remove('night', 'rainy', 'gray');
+    const wc = wxClass(c);
+    if (wc) root.classList.add(wc);
+    const found = w.hourly.time.findIndex((t) => new Date(t) > new Date());
+    const i0 = Math.max(0, Math.min(hLen - 1, (found < 0 ? hLen - 1 : found) - 1));
     const lo = Math.min(...w.daily.temperature_2m_min), hi = Math.max(...w.daily.temperature_2m_max);
     const at = (v) => ((v - lo) / (hi - lo || 1)) * 100;
-    const hours = [0, 1, 2, 3, 4, 5].map((k) => { const i = i0 + k * 2; return { x: 22 + k * 51, i, t: w.hourly.temperature_2m[i] }; });
+    const hours = [0, 1, 2, 3, 4, 5].map((k) => { const i = Math.min(hLen - 1, i0 + k * 2); return { x: 22 + k * 51, i, t: w.hourly.temperature_2m[i] }; });
     const tMin = Math.min(...hours.map((p) => p.t)), tMax = Math.max(...hours.map((p) => p.t));
     hours.forEach((p) => (p.y = 18 + (1 - (p.t - tMin) / (tMax - tMin || 1)) * 24));
     // a smooth curve: every segment leaves and arrives horizontally
     const path = hours.map((p, k) => (k ? `C${hours[k - 1].x + 25},${hours[k - 1].y} ${p.x - 25},${p.y} ${p.x},${p.y}` : `M${p.x},${p.y}`)).join(' ');
+    const areaPath = `${path} L${hours[hours.length - 1].x},52 L${hours[0].x},52 Z`;
     root.innerHTML = `<div class="ph-head"><div class="title">${esc(w.city)}</div><div class="grow"></div><button class="tbtn quiet chg">${$t('Şehri değiştir')}</button></div>
     <div class="ph-body"><div class="between" style="align-items:center"><div class="row" style="gap:10px"><span class="wx-now">${Math.round(c.temperature_2m)}°</span>${wxIcon(wxKind(c.weather_code, c.is_day), 40)}</div><div class="wx-cond"><span>${WX_TEXT[wxKind(c.weather_code, c.is_day)]}</span><span class="sub faint">${$t('hissedilen')} ${Math.round(c.apparent_temperature)}°</span><span class="sub faint">${$t('Nem')} ${c.relative_humidity_2m}${$t('% · Rüzgar')} ${Math.round(c.wind_speed_10m)} ${$t('km/s')}</span></div></div>
-    <svg class="wx-curve" viewBox="0 0 298 52" width="100%" height="52"><path d="${path}" fill="none" stroke="#ffc533" stroke-width="1.8"/>${hours.map((p) => `<circle cx="${p.x}" cy="${p.y}" r="2.4" fill="#ffc533"/><text x="${p.x}" y="${p.y - 7}">${Math.round(p.t)}°</text>`).join('')}</svg>
+    <svg class="wx-curve" viewBox="0 0 298 52" width="100%" height="52"><defs><linearGradient id="wxArea" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ffc533" stop-opacity=".26"/><stop offset="100%" stop-color="#ffc533" stop-opacity="0"/></linearGradient></defs><path d="${areaPath}" fill="url(#wxArea)"/><path d="${path}" fill="none" stroke="#ffc533" stroke-width="2" stroke-linecap="round"/>${hours.map((p) => `<circle cx="${p.x}" cy="${p.y}" r="2.6" fill="#ffc533"/><text x="${p.x}" y="${p.y - 7}">${Math.round(p.t)}°</text>`).join('')}</svg>
     <div class="wx-hours">${hours.map((p, k) => `<div><span class="sub faint">${k ? pad2(new Date(w.hourly.time[p.i]).getHours()) : $t('Şimdi')}</span>${wxIcon(wxKind(w.hourly.weather_code[p.i], w.hourly.is_day[p.i]), 20)}<span class="sub rain">${w.hourly.precipitation_probability[p.i] >= 20 ? w.hourly.precipitation_probability[p.i] + '%' : ''}</span></div>`).join('')}</div>
     <div class="wx-days">${w.daily.time.map((t, i) => { const d = new Date(t + 'T00:00'); const mn = w.daily.temperature_2m_min[i], mx = w.daily.temperature_2m_max[i]; const now = i ? '' : `<s style="left:${Math.max(0, Math.min(100, at(c.temperature_2m)))}%"></s>`; return `<div class="wx-day"><b>${i ? DAYS[d.getDay()] : $t('Bugün')}</b>${wxIcon(wxKind(w.daily.weather_code[i]), 20)}<span class="faint">${Math.round(mn)}°</span><div class="range"><i style="left:${at(mn)}%;right:${100 - at(mx)}%;background:linear-gradient(90deg,${tempColor(mn)},${tempColor(mx)})"></i>${now}</div><b>${Math.round(mx)}°</b></div>`; }).join('')}</div></div>`;
     root.querySelector('.chg').onclick = () => { closePanel(); import('./settings.js').then((s) => s.openSettings('weather')); };
@@ -1310,18 +1410,26 @@ def('notes', $t('Notlar'), 'prod', 'note', $t('Hızlı not; yazdığın an kayde
 });
 const mmss = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return `${pad2(Math.floor(s / 60))}:${pad2(s % 60)}`; };
 def('pomodoro', $t('Pomodoro'), 'prod', 'focus', $t('Odak ve mola döngüsü; halka ile kalan süre.'), (el) => {
-  el.innerHTML = `<div class="rg"></div><div class="stack"><span class="sub md"></span><span class="big tm" style="font-size:17px"></span></div><button class="ctl go" style="background:var(--bad);color:#fff;width:28px;height:28px"></button>`;
-  const rg = el.querySelector('.rg'), md = el.querySelector('.md'), tm = el.querySelector('.tm'), go = el.querySelector('.go');
+  const C = 2 * Math.PI * ((26 - 3) / 2);
+  el.innerHTML = `<div class="rg">${ringSvg(0, 26, 'var(--bad)', 3)}</div><div class="stack"><span class="sub md"></span><span class="big tm" style="font-size:17px"></span></div><button class="ctl go" style="background:var(--bad);color:#fff;width:28px;height:28px"></button>`;
+  const arc = el.querySelectorAll('.rg circle')[1], md = el.querySelector('.md'), tm = el.querySelector('.tm'), go = el.querySelector('.go');
   go.onclick = (e) => { e.stopPropagation(); blip(); pomoStart(); };
   el.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); pomoReset(); };
+  let lastKey = '';
   const draw = () => {
     const p = timers.pomo;
     const total = (p.mode === 'rest' ? cfg.pomodoro.rest : cfg.pomodoro.focus) * 60e3;
     const left = p.mode === 'idle' ? total : p.left || p.end - Date.now();
+    const s = mmss(left), run = p.mode !== 'idle' && !p.left;
+    const key = `${p.mode}|${p.round}|${run}|${s}`;
+    if (key === lastKey) return;
+    lastKey = key;
     md.textContent = p.mode === 'idle' ? $t('Odak') : `${p.mode === 'focus' ? $t('Odak') : $t('Mola')} ${p.round}`;
-    tm.textContent = mmss(left);
-    rg.innerHTML = ringSvg(((total - left) / total) * 100, 26, p.mode === 'rest' ? 'var(--good)' : 'var(--bad)', 3);
-    go.innerHTML = icon(p.mode !== 'idle' && !p.left ? 'pause' : 'play', 13);
+    tm.textContent = s;
+    const pct = Math.max(0, Math.min(100, ((total - left) / total) * 100));
+    arc.setAttribute('stroke', p.mode === 'rest' ? 'var(--good)' : 'var(--bad)');
+    arc.setAttribute('stroke-dashoffset', String(C * (1 - pct / 100)));
+    go.innerHTML = icon(run ? 'pause' : 'play', 13);
   };
   const a = onTick(draw), b = bus.on('timers', draw);
   return () => { a(); b(); };
@@ -1336,10 +1444,26 @@ def('timer', $t('Zamanlayıcı'), 'prod', 'timer', $t('Geri sayım; tıkla, sür
     });
   });
   el.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); timerReset(); };
+  const C = 2 * Math.PI * ((24 - 3) / 2);
+  el.innerHTML = `<span class="tic">${icon('timer', 18)}</span><span class="trg" style="display:none">${ringSvg(0, 24, 'var(--warn)', 3)}</span><div class="stack"><span class="sub tl"></span><span class="lbl tv" style="font-size:14px"></span></div>`;
+  const tic = el.querySelector('.tic'), trg = el.querySelector('.trg'), arc = trg.querySelectorAll('circle')[1], tl = el.querySelector('.tl'), tv = el.querySelector('.tv');
+  let lastKey = '';
   const draw = () => {
     const t = timers.timer;
     const left = t.left || (t.end ? t.end - Date.now() : 0);
-    el.innerHTML = `${t.total ? ringSvg(100 - (left / t.total) * 100, 24, 'var(--warn)', 3) : icon('timer', 18)}<div class="stack"><span class="sub">${t.left ? $t('Duraklatıldı') : t.end ? $t('Kalan') : $t('Zamanlayıcı')}</span><span class="lbl" style="font-size:14px">${t.end || t.left ? mmss(left) : $t('Başlat')}</span></div>`;
+    const active = !!(t.end || t.left), s = active ? mmss(left) : $t('Başlat');
+    const lbl = t.left ? $t('Duraklatıldı') : t.end ? $t('Kalan') : $t('Zamanlayıcı');
+    const key = `${!!t.total}|${lbl}|${s}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    tic.style.display = t.total ? 'none' : '';
+    trg.style.display = t.total ? '' : 'none';
+    if (t.total) {
+      const pct = Math.max(0, Math.min(100, 100 - (left / t.total) * 100));
+      arc.setAttribute('stroke-dashoffset', String(C * (1 - pct / 100)));
+    }
+    tl.textContent = lbl;
+    tv.textContent = s;
   };
   const a = onTick(draw), b = bus.on('timers', draw);
   return () => { a(); b(); };
@@ -1365,20 +1489,20 @@ def('currency', $t('Döviz'), 'fin', 'fx', $t('Canlı kur; ayarlardan para birim
   hov(el, () => openSearch(null, `100 ${cfg.fx.from} to ${cfg.fx.to}`));
   return use('fx', (r) => {
     if (!r) return;
-    el.innerHTML = `${icon('fx', 16)}<div class="stack"><span class="sub">1 ${cfg.fx.from}</span><span class="lbl" style="font-size:14px">${(r.rates[cfg.fx.to] || 0).toLocaleString(LOCALE, { maximumFractionDigits: 3 })} ${cfg.fx.to}</span></div>`;
+    el.innerHTML = `${icon('fx', 16)}<div class="stack"><span class="sub">1 ${esc(cfg.fx.from)}</span><span class="lbl" style="font-size:14px">${(r.rates[cfg.fx.to] || 0).toLocaleString(LOCALE, { maximumFractionDigits: 3 })} ${esc(cfg.fx.to)}</span></div>`;
   });
 });
 def('crypto', $t('Kripto'), 'fin', 'coin', $t('Bitcoin ve Ethereum fiyatı, 24 saatlik değişim.'), (el) => {
-  hov(el, () => invoke('open_url', { url: `https://www.coingecko.com/en/coins/${cfg.crypto[0] || 'bitcoin'}` }));
+  hov(el, () => invoke('open_url', { url: `https://www.coingecko.com/en/coins/${encodeURIComponent(cfg.crypto[0] || 'bitcoin')}` }));
   return use('crypto', (r) => {
     if (!r) return;
-    el.innerHTML = cfg.crypto.map((id) => { const c = r[id]; if (!c) return ''; const up = c.usd_24h_change >= 0; return `<div class="stack"><span class="sub">${id === 'bitcoin' ? 'BTC' : id === 'ethereum' ? 'ETH' : id.slice(0, 4).toUpperCase()}</span><span class="lbl">$${c.usd.toLocaleString('en-US', { maximumFractionDigits: c.usd > 100 ? 0 : 2 })} <span style="color:${up ? 'var(--good)' : 'var(--bad)'}">${up ? '▲' : '▼'}${Math.abs(c.usd_24h_change).toFixed(1)}%</span></span></div>`; }).join('');
+    el.innerHTML = cfg.crypto.map((id) => { const c = r[id]; if (!c) return ''; const up = c.usd_24h_change >= 0; const sym = id === 'bitcoin' ? 'BTC' : id === 'ethereum' ? 'ETH' : esc(String(id).slice(0, 4).toUpperCase()); return `<div class="stack"><span class="sub">${sym}</span><span class="lbl">$${c.usd.toLocaleString('en-US', { maximumFractionDigits: c.usd > 100 ? 0 : 2 })} <span style="color:${up ? 'var(--good)' : 'var(--bad)'}">${up ? '▲' : '▼'}${Math.abs(c.usd_24h_change).toFixed(1)}%</span></span></div>`; }).join('');
   });
 });
 
 // =============== developer ===============
 def('github', $t('GitHub Serisi'), 'dev', 'github', $t('Katkı ızgarası ve günlük seri (ayarlardan kullanıcı adı).'), (el) => {
-  hov(el, () => (cfg.ghUser ? invoke('open_url', { url: `https://github.com/${cfg.ghUser}` }) : import('./settings.js').then((s) => s.openSettings('dev'))));
+  hov(el, () => (cfg.ghUser ? invoke('open_url', { url: `https://github.com/${encodeURIComponent(cfg.ghUser)}` }) : import('./settings.js').then((s) => s.openSettings('dev'))));
   return use('gh', (r) => {
     if (!r) { el.innerHTML = `${icon('github', 16)}<span class="sub">${$t('Kullanıcı adı ekle')}</span>`; return; }
     const c = r.contributions.slice(-14 * 7);
@@ -1404,13 +1528,14 @@ export function openCalendar(anchor) {
       evs.forEach((e) => { const k = ymd(e.start); if (!byDay.has(k)) byDay.set(k, []); byDay.get(k).push(e); });
       const tk = ymd(new Date()), sk = ymd(calSel);
       let grid = [1, 2, 3, 4, 5, 6, 0].map((d) => `<div class="dow">${DAYS[d]}</div>`).join('');
+      const safeCol = (c) => (/^#[0-9a-f]{3,8}$/i.test(c) || /^var\(--[a-z0-9-]+\)$/i.test(c) ? c : 'var(--accent)');
       for (let i = 0; i < 42; i++) {
         const d = new Date(y, m, 1 - off + i), k = ymd(d), list = byDay.get(k) || [];
-        grid += `<button class="day${d.getMonth() !== m ? ' other' : ''}${k === tk ? ' today' : ''}${k === sk ? ' sel' : ''}" data-k="${k}"><span>${d.getDate()}</span><em>${list.slice(0, 3).map((e) => `<i style="background:${e.color}"></i>`).join('')}</em></button>`;
+        grid += `<button class="day${d.getMonth() !== m ? ' other' : ''}${k === tk ? ' today' : ''}${k === sk ? ' sel' : ''}" data-k="${k}"><span>${d.getDate()}</span><em>${list.slice(0, 3).map((e) => `<i style="background:${safeCol(e.color)}"></i>`).join('')}</em></button>`;
       }
       const dayEv = byDay.get(sk) || [];
       root.innerHTML = `<div class="ph-head"><div class="title">${MONTHS[m]} ${y}</div><div class="grow"></div><button class="ibtn sync" title="${$t('Takvim aboneliklerini yenile')}">${icon('refresh', 13)}</button><button class="ibtn pv">${icon('chevl', 15)}</button><button class="tbtn quiet td">${$t('Bugün')}</button><button class="ibtn nx">${icon('chevr', 15)}</button></div><div class="cal">${grid}</div>
-        <div class="ph-body fill agenda"><div class="between"><span class="sub mut">${calSel.toLocaleDateString(LOCALE, { weekday: 'long', day: 'numeric', month: 'long' })}</span><span class="sub faint">${dayEv.length} ${$t('etkinlik')}</span></div>${dayEv.map((e) => `<div class="ev"><span class="tm">${e.allDay ? $t('Tüm gün') : e.start.toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' })}</span><i class="bar-v" style="background:${e.color}"></i><span class="what" title="${esc(e.src || '')}">${esc(e.title)}</span>${e.id ? `<button class="ibtn del" data-id="${e.id}">${icon('close', 12)}</button>` : ''}</div>`).join('') || `<p class="faint" style="padding:8px 0">${$t('Boş bir gün.')}</p>`}</div>
+        <div class="ph-body fill agenda"><div class="between"><span class="sub mut">${calSel.toLocaleDateString(LOCALE, { weekday: 'long', day: 'numeric', month: 'long' })}</span><span class="sub faint">${dayEv.length} ${$t('etkinlik')}</span></div>${dayEv.map((e) => `<div class="ev"><span class="tm">${e.allDay ? $t('Tüm gün') : e.start.toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' })}</span><i class="bar-v" style="background:${safeCol(e.color)}"></i><span class="what" title="${esc(e.src || '')}">${esc(e.title)}</span>${e.id ? `<button class="ibtn del" data-id="${esc(e.id)}">${icon('close', 12)}</button>` : ''}</div>`).join('') || `<p class="faint" style="padding:8px 0">${$t('Boş bir gün.')}</p>`}</div>
         <div class="cal-add"><div class="row"><input class="nt line-in grow" placeholder="${$t('Yeni etkinlik')}"><button class="ibtn add" title="${$t('Ekle')}">${icon('plus', 14)}</button></div><div class="row more"><input class="tt" type="time"><select class="rp"><option value="none">${$t('Tekrar yok')}</option><option value="weekly">${$t('Her hafta')}</option><option value="monthly">${$t('Her ay')}</option><option value="yearly">${$t('Her yıl')}</option></select></div></div>`;
       root.querySelector('.pv').onclick = () => { calMonth.setMonth(m - 1); draw(); };
       root.querySelector('.nx').onclick = () => { calMonth.setMonth(m + 1); draw(); };

@@ -147,7 +147,7 @@ pub fn taskbar_inset(mon: RECT, top: bool) -> i32 {
         unsafe {
             let mut d = abd(t);
             if appbar_msg(ABM_GETSTATE, &mut d) as u32 & ABS_AUTOHIDE != 0 || !IsWindowVisible(t).as_bool() {
-                return 0;
+                continue;
             }
             let mut r = RECT::default();
             if GetWindowRect(t, &mut r).is_err() {
@@ -211,7 +211,7 @@ fn appbar_window() -> Option<HWND> {
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let _ = tx.send(h.0 as isize);
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
@@ -337,12 +337,25 @@ pub fn forget_appbar() {
 }
 
 pub fn remove_appbar() {
-    let _op = OP.lock().unwrap();
-    *WANT.lock().unwrap() = None;
-    let mut reg = APPBAR.lock().unwrap();
+    let _op = OP.lock().unwrap_or_else(|e| e.into_inner());
+    *WANT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut reg = APPBAR.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(h) = reg.take() {
         let mut d = abd(HWND(h as *mut _));
         appbar_msg(ABM_REMOVE, &mut d);
+    }
+}
+
+pub fn remove_appbar_nonblocking() {
+    let Ok(_op) = OP.try_lock() else { return };
+    if let Ok(mut w) = WANT.try_lock() {
+        *w = None;
+    }
+    if let Ok(mut reg) = APPBAR.try_lock() {
+        if let Some(h) = reg.take() {
+            let mut d = abd(HWND(h as *mut _));
+            appbar_msg(ABM_REMOVE, &mut d);
+        }
     }
 }
 

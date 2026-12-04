@@ -95,8 +95,8 @@ fn badges() -> Map<String, Value> {
             if sqlite3_prepare_v2(db, SQL.as_ptr(), -1, &mut st, std::ptr::null_mut()) == 0 {
                 let text = |st, col| {
                     let p = sqlite3_column_blob(st, col);
-                    let n = sqlite3_column_bytes(st, col) as usize;
-                    if p.is_null() { String::new() } else { String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned() }
+                    let n = sqlite3_column_bytes(st, col).max(0) as usize;
+                    if p.is_null() || n == 0 { String::new() } else { String::from_utf8_lossy(std::slice::from_raw_parts(p, n)).into_owned() }
                 };
                 while sqlite3_step(st) == ROW {
                     if let Some(n) = badge_value(&text(st, 1)) {

@@ -71,7 +71,7 @@ pub fn stats() -> Stats {
     let mut p = PREV.lock().unwrap();
     let cpu = if p.total > 0 && total > p.total {
         let dt = (total - p.total) as f64;
-        (100.0 * (1.0 - (idle - p.idle) as f64 / dt)).clamp(0.0, 100.0) as f32
+        (100.0 * (1.0 - idle.saturating_sub(p.idle) as f64 / dt)).clamp(0.0, 100.0) as f32
     } else {
         0.0
     };
@@ -96,12 +96,13 @@ pub fn stats() -> Stats {
     }
     let battery = if ps.BatteryFlag == 128 || ps.BatteryLifePercent > 100 { None } else { Some(ps.BatteryLifePercent) };
     let (mut free, mut tot) = (0u64, 0u64);
+    let drv = std::env::var("SystemDrive").ok().filter(|s| s.len() == 2 && s.ends_with(':')).unwrap_or_else(|| "C:".to_string());
     unsafe {
-        let _ = GetDiskFreeSpaceExW(&HSTRING::from("C:\\"), None, Some(&mut tot), Some(&mut free));
+        let _ = GetDiskFreeSpaceExW(&HSTRING::from(format!("{drv}\\")), None, Some(&mut tot), Some(&mut free));
     }
     Stats {
         cpu,
-        ram_used: m.ullTotalPhys - m.ullAvailPhys,
+        ram_used: m.ullTotalPhys.saturating_sub(m.ullAvailPhys),
         ram_total: m.ullTotalPhys,
         battery,
         charging: ps.ACLineStatus == 1,
@@ -112,12 +113,25 @@ pub fn stats() -> Stats {
     }
 }
 
-static SYS: Mutex<Option<sysinfo::System>> = Mutex::new(None);
+static SYS: Mutex<Option<(sysinfo::System, Instant)>> = Mutex::new(None);
 
-/// Top processes by CPU or RAM, grouped by name. Only refreshed while a widget asks.
+/// Top processes by CPU or RAM, grouped by name. Only refreshed while a widget asks,
+/// and evicted after 20s idle so process metadata doesn't stay in RAM permanently.
 pub fn top(by_ram: bool) -> Vec<Value> {
-    let mut g = SYS.lock().unwrap();
-    let s = g.get_or_insert_with(sysinfo::System::new);
+    let mut g = SYS.lock().unwrap_or_else(|e| e.into_inner());
+    let spawn_reaper = g.is_none();
+    let (s, used) = g.get_or_insert_with(|| (sysinfo::System::new(), Instant::now()));
+    *used = Instant::now();
+    if spawn_reaper {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let mut g = SYS.lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().map_or(true, |(_, t)| t.elapsed().as_secs() > 20) {
+                *g = None;
+                return;
+            }
+        });
+    }
     s.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::All,
         true,
@@ -142,7 +156,7 @@ pub fn top(by_ram: bool) -> Vec<Value> {
     if by_ram {
         v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
     } else {
-        v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
+        v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
     }
     v.into_iter().take(5).map(|(n, (c, r, e))| json!({"name": n, "cpu": c, "ram": r, "exe": e})).collect()
 }
@@ -175,7 +189,7 @@ impl ScreenTime {
 pub static SCREEN: Mutex<Option<ScreenTime>> = Mutex::new(None);
 
 pub fn today() -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let off = local_offset_secs();
     let d = (now + off) / 86400;
     format!("{}", d)
@@ -316,17 +330,20 @@ pub fn find_files(q: &str, limit: usize) -> Vec<Value> {
     if words.is_empty() {
         return vec![];
     }
-    let f = FILES.lock().unwrap();
-    let mut hits: Vec<(i32, &String)> = f
-        .iter()
-        .filter(|(n, _)| words.iter().all(|w| n.contains(w)))
-        .map(|(n, p)| (if n.starts_with(words[0]) { 0 } else { 1 } + (n.len() as i32 / 12), p))
-        .collect();
-    hits.sort_by_key(|h| h.0);
-    hits.into_iter()
-        .take(limit)
-        .map(|(_, p)| {
-            let md = std::fs::metadata(p).ok();
+    let paths: Vec<String> = {
+        let f = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hits: Vec<(i32, &String)> = f
+            .iter()
+            .filter(|(n, _)| words.iter().all(|w| n.contains(w)))
+            .map(|(n, p)| (if n.starts_with(words[0]) { 0 } else { 1 } + (n.len() as i32 / 12), p))
+            .collect();
+        hits.sort_by_key(|h| h.0);
+        hits.into_iter().take(limit).map(|(_, p)| p.clone()).collect()
+    };
+    paths
+        .into_iter()
+        .map(|p| {
+            let md = std::fs::metadata(&p).ok();
             json!({"path": p, "dir": md.as_ref().map(|m| m.is_dir()).unwrap_or(false), "size": md.map(|m| m.len()).unwrap_or(0)})
         })
         .collect()
@@ -346,6 +363,11 @@ pub fn antigravity_usage() -> Result<Value, String> {
 }
 
 
+static HTTPS_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+fn https_agent() -> &'static ureq::Agent {
+    HTTPS_AGENT.get_or_init(|| ureq::AgentBuilder::new().https_only(true).timeout(std::time::Duration::from_secs(15)).build())
+}
+
 pub fn codex_usage() -> Result<Value, String> {
     let home = std::env::var("USERPROFILE").map_err(|e| e.to_string())?;
     let raw = std::fs::read_to_string(Path::new(&home).join(".codex").join("auth.json"))
@@ -353,7 +375,8 @@ pub fn codex_usage() -> Result<Value, String> {
     let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let tok = v["tokens"]["access_token"].as_str().ok_or("token yok")?;
     let acc = v["tokens"]["account_id"].as_str().unwrap_or("");
-    let r: Value = ureq::get("https://chatgpt.com/backend-api/wham/usage")
+    let r: Value = https_agent()
+        .get("https://chatgpt.com/backend-api/wham/usage")
         .set("Authorization", &format!("Bearer {}", tok))
         .set("ChatGPT-Account-Id", acc)
         .set("User-Agent", "smartdock")
@@ -371,12 +394,9 @@ pub fn http_text(url: &str) -> Result<String, String> {
     }
     let u = url.replacen("webcal://", "https://", 1);
     // a redirect must not downgrade to plain http; into_string() already stops at 10 MB
-    ureq::AgentBuilder::new()
-        .https_only(true)
-        .build()
+    https_agent()
         .get(&u)
         .set("User-Agent", "smartdock")
-        .timeout(std::time::Duration::from_secs(15))
         .call()
         .map_err(|e| e.to_string())?
         .into_string()

@@ -70,17 +70,33 @@ fn icons_get() -> bool {
 
 // ---------- keep awake ----------
 static AWAKE: AtomicBool = AtomicBool::new(false);
+static AWAKE_WAKE: std::sync::OnceLock<(Mutex<bool>, std::sync::Condvar)> = std::sync::OnceLock::new();
 fn awake_set(on: bool) {
-    if AWAKE.swap(on, Ordering::SeqCst) == on || !on {
-        return;
-    }
-    std::thread::spawn(|| {
-        use windows::Win32::System::Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
-        while AWAKE.load(Ordering::SeqCst) {
-            unsafe { SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
-            std::thread::sleep(std::time::Duration::from_secs(20));
-        }
+    let (m, cv) = AWAKE_WAKE.get_or_init(|| {
+        let pair = (Mutex::new(false), std::sync::Condvar::new());
+        std::thread::spawn(|| {
+            use windows::Win32::System::Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+            let (m, cv) = AWAKE_WAKE.get().unwrap();
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                while !*g {
+                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(g);
+                unsafe { SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
+                g = m.lock().unwrap_or_else(|e| e.into_inner());
+                if *g {
+                    let (ng, _) = cv.wait_timeout(g, std::time::Duration::from_secs(20)).unwrap_or_else(|e| e.into_inner());
+                    g = ng;
+                }
+            }
+        });
+        pair
     });
+    AWAKE.store(on, Ordering::SeqCst);
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    *g = on;
+    cv.notify_all();
 }
 
 pub fn qs_get() -> Value {
@@ -140,7 +156,7 @@ pub fn bt_devices() -> Vec<Value> {
     use windows::Devices::Enumeration::DeviceInformation;
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let audio = crate::bt::audio_names();
+    let audio: Vec<String> = crate::bt::audio_names().into_iter().map(|n| n.to_lowercase()).collect();
     let classic = BluetoothDevice::GetDeviceSelectorFromPairingState(true).ok();
     let le = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).ok();
     for (sel, is_le) in [(classic, false), (le, true)] {
@@ -161,7 +177,8 @@ pub fn bt_devices() -> Vec<Value> {
                 let av = x.and_then(|x| x.ClassOfDevice().and_then(|c| c.MajorClass()).ok()) == Some(windows::Devices::Bluetooth::BluetoothMajorClass::AudioVideo);
                 (on, av)
             };
-            let a = av || audio.iter().any(|n| { let (x, y) = (n.to_lowercase(), name.to_lowercase()); x.contains(&y) || y.contains(&x) });
+            let name_lo = name.to_lowercase();
+            let a = av || audio.iter().any(|x| x.contains(&name_lo) || name_lo.contains(x.as_str()));
             out.push(json!({"id": id.to_string(), "name": name, "connected": on, "audio": a}));
         }
     }
@@ -170,16 +187,23 @@ pub fn bt_devices() -> Vec<Value> {
 }
 
 // ---------- storage ----------
+fn system_drive() -> String {
+    std::env::var("SystemDrive").ok().filter(|s| s.len() == 2 && s.ends_with(':')).unwrap_or_else(|| "C:".to_string())
+}
+
 pub fn storage_info() -> Value {
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let drv = system_drive();
+    let root = windows::core::HSTRING::from(format!("{drv}\\"));
     let (mut free, mut total) = (0u64, 0u64);
     unsafe {
-        let _ = GetDiskFreeSpaceExW(w!("C:\\"), None, Some(&mut total), Some(&mut free));
+        let _ = GetDiskFreeSpaceExW(&root, None, Some(&mut total), Some(&mut free));
     }
-    json!({"drive": "C:", "total": total, "free": free})
+    json!({"drive": drv, "total": total, "free": free})
 }
 
 static SCAN: Mutex<Option<(std::time::Instant, Value)>> = Mutex::new(None);
+static SCAN_INFLIGHT: Mutex<()> = Mutex::new(());
 
 fn dir_size(p: &std::path::Path, depth: u32) -> u64 {
     use std::os::windows::fs::MetadataExt;
@@ -201,17 +225,19 @@ fn dir_size(p: &std::path::Path, depth: u32) -> u64 {
     sum
 }
 
-/// Walks every file on C: once (15-20 s); the result is kept for 5 minutes.
+/// Walks every file on the system drive once (15-20 s); the result is kept for 5 minutes.
 pub fn storage_scan() -> Value {
-    if let Some((t, v)) = SCAN.lock().unwrap().as_ref() {
+    let _inflight = SCAN_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, v)) = SCAN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if t.elapsed().as_secs() < 300 {
             return v.clone();
         }
     }
     use std::os::windows::fs::MetadataExt;
+    let root = format!("{}\\", system_drive());
     let mut parts: Vec<(String, u64)> = Vec::new();
     let mut loose = 0u64;
-    if let Ok(rd) = std::fs::read_dir("C:\\") {
+    if let Ok(rd) = std::fs::read_dir(&root) {
         for e in rd.flatten() {
             let Ok(m) = e.metadata() else { continue };
             let name = e.file_name().to_string_lossy().to_string();
@@ -294,8 +320,10 @@ fn lhm_walk(n: &Value, hw: &str, out: &mut Vec<(String, String, f64)>) {
         }
     }
 }
+static LHM_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
 fn lhm() -> Option<Value> {
-    let v: Value = ureq::get("http://127.0.0.1:8085/data.json").timeout(std::time::Duration::from_millis(1500)).call().ok()?.into_json().ok()?;
+    let agent = LHM_AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(std::time::Duration::from_millis(1500)).build());
+    let v: Value = agent.get("http://127.0.0.1:8085/data.json").call().ok()?.into_json().ok()?;
     let mut all = Vec::new();
     lhm_walk(&v, "", &mut all);
     if all.is_empty() {

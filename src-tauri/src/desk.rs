@@ -95,11 +95,36 @@ fn hidden(cmd: &str, args: &[&str]) -> Option<std::process::Output> {
 }
 
 fn lhm_running() -> bool {
-    hidden("tasklist", &["/FI", "IMAGENAME eq LibreHardwareMonitor.exe", "/NH"])
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("LibreHardwareMonitor.exe"))
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                if String::from_utf16_lossy(&pe.szExeFile[..len]).eq_ignore_ascii_case("LibreHardwareMonitor.exe") {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
 }
 
 pub fn lhm_task_exists() -> bool {
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let p = std::path::Path::new(&root).join("System32").join("Tasks").join(TASK);
+        if p.exists() {
+            return true;
+        }
+    }
     hidden("schtasks", &["/Query", "/TN", TASK]).is_some_and(|o| o.status.success())
 }
 
@@ -121,15 +146,20 @@ pub fn lhm_setup() -> Result<(), String> {
     for (k, v) in [("startMinMenuItem", "true"), ("minTrayMenuItem", "true"), ("minCloseMenuItem", "true"), ("runWebServerMenuItem", "true"), ("listenerPort", "8085")] {
         let key = format!("key=\"{k}\"");
         if let Some(i) = s.find(&key) {
-            let end = s[i..].find("/>").map(|e| i + e).unwrap_or(i);
-            s.replace_range(i..end, &format!("key=\"{k}\" value=\"{v}\" "));
+            if let Some(e) = s[i..].find("/>") {
+                s.replace_range(i..i + e, &format!("key=\"{k}\" value=\"{v}\" "));
+            }
         } else if let Some(i) = s.find("</appSettings>") {
             s.insert_str(i, &format!("  <add key=\"{k}\" value=\"{v}\" />\n  "));
         }
     }
     std::fs::write(&cfg, s).map_err(|e| e.to_string())?;
+    let exe_str = exe.to_string_lossy();
+    if exe_str.contains('"') || exe_str.contains('\n') || exe_str.contains('\r') {
+        return Err("Geçersiz LibreHardwareMonitor yolu".into());
+    }
     // schtasks needs admin for /RL HIGHEST: ask once via UAC
-    let args = format!("/Create /F /TN \"{TASK}\" /SC ONLOGON /RL HIGHEST /DELAY 0000:15 /TR \"\\\"{}\\\"\"", exe.display());
+    let args = format!("/Create /F /TN \"{TASK}\" /SC ONLOGON /RL HIGHEST /DELAY 0000:15 /TR \"\\\"{exe_str}\\\"\"");
     let ok = unsafe {
         ShellExecuteW(HWND::default(), &windows::core::HSTRING::from("runas"), &windows::core::HSTRING::from("schtasks.exe"), &windows::core::HSTRING::from(args), None, windows::Win32::UI::WindowsAndMessaging::SW_HIDE)
     };

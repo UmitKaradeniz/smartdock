@@ -64,15 +64,20 @@ export function defaultPins(list) {
 
 // ---------- unread counts: taskbar badges + notification center + window titles + flashing windows ----------
 let notifs = { ids: {}, names: {}, badges: {} };
-invoke('notif_get').then((n) => { notifs = n; bus.emit('notifs'); }).catch(() => {});
-listen('notifs', (n) => { notifs = n; bus.emit('notifs'); });
+let notifsInit = false;
+function initNotifs() {
+  if (notifsInit) return;
+  notifsInit = true;
+  if (!cfg.notifBase) { cfg.notifBase = Date.now(); save(); }
+  invoke('notif_get').then((n) => { notifs = n; bus.emit('notifs'); }).catch(() => {});
+  listen('notifs', (n) => { notifs = n; bus.emit('notifs'); });
+}
 // "(3) WhatsApp", "Gelen Kutusu (12) - Gmail", "Slack - 4 new items" stay out: only bracketed counts
 const titleCount = (t) => +((t.match(/^\s*[([](\d{1,4})[)\]]/) || t.match(/\((\d{1,4})\)(?=\s*(?:[-–—|•·]|$))/) || [])[1] || 0);
 // a browser's title is the active tab's ("(1) X'te ..."), not the browser's own unread state
 const BROWSER = /\\(chrome|msedge|firefox|brave|opera|vivaldi|arc|zen|librewolf)\.exe$/i;
 // Notifications stay in the notification center long after they were read; like a taskbar
 // badge, only those newer than the last time the app was in front count.
-if (!cfg.notifBase) { cfg.notifBase = Date.now(); save(); }
 const seenKeys = (ws, p, name) => [...new Set([p?.id, ...ws.map((w) => w.aumid), p?.name || name].filter(Boolean).map(low))];
 function unread(ws, p, name) {
   const keys = seenKeys(ws, p, name);
@@ -95,6 +100,7 @@ function markSeen(keys) {
 }
 
 export function mountApps(el) {
+  initNotifs();
   el.classList.add('w-apps');
   let wins = { list: [], fg: 0, flash: [] };
   let drag = null; // { key, el, x0, moved, list }
@@ -142,7 +148,7 @@ export function mountApps(el) {
         const thumb = h('div', { class: 'wthumb' });
         // minimized: the frame saved as it was minimized (none if it was minimized before the dock started)
         const shot = h('img', { class: 'shot', src: `${SD}/winprev?hwnd=${win.hwnd}&w=260&t=${ts}`, alt: '' });
-        shot.onerror = () => { thumb.innerHTML = `<img class="fb" src="${icSrc}"><span>${win.minimized ? $t('Simge durumunda') : $t('Önizleme yok')}</span>`; };
+        shot.onerror = () => { thumb.replaceChildren(h('img', { class: 'fb', src: icSrc, alt: '' }), h('span', {}, win.minimized ? $t('Simge durumunda') : $t('Önizleme yok'))); };
         thumb.append(shot);
         if (win.other) thumb.append(h('i', { class: 'wmin' }, $t('Başka masaüstünde')));
         else if (win.minimized) thumb.append(h('i', { class: 'wmin' }, $t('Simge durumunda')));
@@ -153,81 +159,123 @@ export function mountApps(el) {
   };
 
   const order = (k) => { const i = cfg.runOrder.indexOf(k); return i < 0 ? 1e9 : i; };
-  const render = () => {
-    if (drag?.moved) return; // the strip is being rearranged; redraw on drop
-    el.textContent = '';
-    const start = h('div', { class: 'app press', 'data-app': 'start', onclick: () => { blip(); invoke('press_start'); } });
-    start.innerHTML = `<div class="start">${START_ICON}</div><div class="tip">${$t('Başlat')}</div>`;
-    el.append(start);
-    const used = new Set();
-    const flash = new Set(wins.flash || []);
-    const item = (key, name, img, ws, p) => {
-      const away = ws.length && ws.every((w) => w.other); // only on other virtual desktops
-      const a = h('div', { class: 'app' + (ws.length ? ' run' : '') + (away ? ' away' : '') + (ws.length > 1 ? ' multi' : '') + (ws.some((w) => w.hwnd === wins.fg) ? ' fg' : ''), 'data-app': key });
-      // exe icons are the most faithful; fall back to the shell's AppsFolder icon, then the running exe
-      const chain = [p && /\.exe$/i.test(p.target) && !/\\windowsapps\\/i.test(p.target) ? p.target : null, img, ws[0]?.aumid, ws[0]?.exe].filter(Boolean);
-      const im = h('img', { src: iconUrl(chain.shift(), 64), alt: '', draggable: 'false' });
-      im.onerror = () => { const n = chain.shift(); if (n) im.src = iconUrl(n, 64); else im.onerror = null; };
-      const tipTxt = ws.length === 1 ? ws[0].title.slice(0, 60) : ws.length > 1 ? `${name} · ${ws.length} ${$t('pencere')}` : name;
-      a.append(im, h('div', { class: 'tip' }, tipTxt));
-      if (ws.length) a.append(h('div', { class: 'dot' }));
-      if (ws.some((w) => w.hwnd === wins.fg)) markSeen(seenKeys(ws, p, name));
-      const n = unread(ws, p, name);
-      if (n) a.append(h('div', { class: 'badge' }, n > 99 ? '99+' : String(n)));
-      else if (ws.some((w) => flash.has(w.hwnd))) a.append(h('div', { class: 'badge ping' }));
+  // Keyed DOM reconciliation: keep existing .app nodes across title/focus/badge updates so images
+  // don't re-decode, hover previews don't break, and magnification doesn't snap back to 1.
+  const startEl = h('div', { class: 'app press', 'data-app': 'start', onclick: () => { blip(); invoke('press_start'); } });
+  startEl.innerHTML = `<div class="start">${START_ICON}</div><div class="tip">${$t('Başlat')}</div>`;
+  const sepEl = h('div', { class: 'sep' });
+  const nodeMap = new Map(); // key -> { a, im, tip, dot, badge, st, iconKey }
+  let lastOrderKey = '';
+
+  const ensureNode = (key, name, img, ws, p, flash) => {
+    let rec = nodeMap.get(key);
+    const away = ws.length && ws.every((w) => w.other);
+    const isFg = ws.some((w) => w.hwnd === wins.fg);
+    const tipTxt = ws.length === 1 ? ws[0].title.slice(0, 60) : ws.length > 1 ? `${name} · ${ws.length} ${$t('pencere')}` : name;
+    const chain = [p && /\.exe$/i.test(p.target) && !/\\windowsapps\\/i.test(p.target) ? p.target : null, img, ws[0]?.aumid, ws[0]?.exe].filter(Boolean);
+    const iconKey = chain[0] || '';
+    if (!rec) {
+      const a = h('div', { class: 'app', 'data-app': key });
+      const im = h('img', { alt: '', draggable: 'false' });
+      const tip = h('div', { class: 'tip' });
+      const dot = h('div', { class: 'dot' });
+      const badge = h('div', { class: 'badge' });
+      a.append(im, tip);
+      const st = { key, name, img, ws, p };
+      rec = { a, im, tip, dot, badge, st, iconKey: '' };
       a.onclick = () => {
         if (swallow) return;
         clearPrevT();
         if (isOpen('winprev')) { prevKey = ''; closePanel(); }
         blip();
-        if (!ws.length) {
-          if (p) { a.classList.add('launching'); setTimeout(() => a.classList.remove('launching'), 1100); launchApp(p); }
+        const { ws: curWs, p: curP } = rec.st;
+        if (!curWs.length) {
+          if (curP) { a.classList.add('launching'); setTimeout(() => a.classList.remove('launching'), 1100); launchApp(curP); }
           return;
         }
-        if (ws.length === 1) return invoke('activate_window', { hwnd: ws[0].hwnd, toggle: true });
-        const i = ws.findIndex((w) => w.hwnd === wins.fg);
-        const next = i < 0 ? ws[0] : ws[(i + 1) % ws.length];
+        if (curWs.length === 1) return invoke('activate_window', { hwnd: curWs[0].hwnd, toggle: true });
+        const i = curWs.findIndex((w) => w.hwnd === wins.fg);
+        const next = i < 0 ? curWs[0] : curWs[(i + 1) % curWs.length];
         invoke('activate_window', { hwnd: next.hwnd, toggle: false });
       };
-      if (ws.length) {
-        a.onmouseenter = () => {
-          clearTimeout(closePrevT); closePrevT = 0;
-          clearTimeout(prevT);
-          prevT = setTimeout(() => showWinPrev(a, key, name, im.currentSrc || im.src, ws), 380);
-        };
-        a.onmouseleave = schedClosePrev;
-      }
-      a.onauxclick = (e) => { if (e.button === 1 && p) launchApp(p); };
-      a.onmousedown = (e) => { clearPrevT(); if (e.button === 0) drag = { key, el: a, x0: e.clientX, moved: false, pin: p, ws, name, img }; };
+      a.onmouseenter = () => {
+        if (!rec.st.ws.length) return;
+        clearTimeout(closePrevT); closePrevT = 0;
+        clearTimeout(prevT);
+        prevT = setTimeout(() => showWinPrev(a, rec.st.key, rec.st.name, im.currentSrc || im.src, rec.st.ws), 380);
+      };
+      a.onmouseleave = () => { if (rec.st.ws.length) schedClosePrev(); };
+      a.onauxclick = (e) => { if (e.button === 1 && rec.st.p) launchApp(rec.st.p); };
+      a.onmousedown = (e) => { clearPrevT(); if (e.button === 0) drag = { key, el: a, x0: e.clientX, moved: false, pin: rec.st.p, ws: rec.st.ws, name: rec.st.name, img: rec.st.img }; };
       a.oncontextmenu = async (e) => {
         clearPrevT();
         e.preventDefault();
         e.stopPropagation();
+        const { ws: curWs, p: curP, name: curName } = rec.st;
         const items = [];
         // jump list "Recent", as on the Windows taskbar; a slow shell must not delay the menu
-        const recent = await Promise.race([invoke('jump_list', { appId: jumpId(ws, p) }).catch(() => []), new Promise((r) => setTimeout(() => r([]), 150))]);
+        const recent = await Promise.race([invoke('jump_list', { appId: jumpId(curWs, curP) }).catch(() => []), new Promise((r) => setTimeout(() => r([]), 150))]);
+        if (!a.isConnected) return;
         for (const r of recent.slice(0, 6)) items.push({ label: r.name.slice(0, 34), icon: 'file', run: () => invoke('open_path', { path: r.path }) });
         if (recent.length) items.push('-');
-        for (const w of ws.slice(0, 6)) items.push({ label: w.title.slice(0, 34) || name, icon: 'window', run: () => invoke('activate_window', { hwnd: w.hwnd, toggle: false }) });
-        if (ws.length) items.push('-');
-        if (p) items.push({ label: $t('Yeni pencere'), icon: 'plus', run: () => launchApp(p) });
-        items.push(p ? { label: $t('Sabitlemeyi kaldır'), icon: 'pin', run: () => unpin(p.id) } : { label: $t('Dock\'a sabitle'), icon: 'pin', run: () => pin({ id: winIcon(ws[0]), name, target: ws[0].exe }) });
-        const exe = ws[0]?.exe || p?.target;
+        for (const w of curWs.slice(0, 6)) items.push({ label: w.title.slice(0, 34) || curName, icon: 'window', run: () => invoke('activate_window', { hwnd: w.hwnd, toggle: false }) });
+        if (curWs.length) items.push('-');
+        if (curP) items.push({ label: $t('Yeni pencere'), icon: 'plus', run: () => launchApp(curP) });
+        items.push(curP ? { label: $t('Sabitlemeyi kaldır'), icon: 'pin', run: () => unpin(curP.id) } : { label: $t('Dock\'a sabitle'), icon: 'pin', run: () => pin({ id: winIcon(curWs[0]), name: curName, target: curWs[0].exe }) });
+        const exe = curWs[0]?.exe || curP?.target;
         if (exe) items.push({ label: $t('Dosya konumunu aç'), icon: 'folder', run: () => invoke('reveal', { path: exe }) });
-        if (ws.length) {
+        if (curWs.length) {
           items.push('-');
-          items.push({ label: $t('Görevi sonlandır'), icon: 'power', danger: true, run: () => invoke('kill_pid', { pids: [...new Set(ws.map((w) => w.pid))] }) });
-          items.push({ label: ws.length > 1 ? $t('Tüm pencereleri kapat') : $t('Pencereyi kapat'), icon: 'close', run: () => ws.forEach((w) => invoke('close_window', { hwnd: w.hwnd })) });
+          items.push({ label: $t('Görevi sonlandır'), icon: 'power', danger: true, run: () => invoke('kill_pid', { pids: [...new Set(curWs.map((w) => w.pid))] }) });
+          items.push({ label: curWs.length > 1 ? $t('Tüm pencereleri kapat') : $t('Pencereyi kapat'), icon: 'close', run: () => curWs.forEach((w) => invoke('close_window', { hwnd: w.hwnd })) });
         }
         menu(a, items);
       };
-      el.append(a);
-      return a;
-    };
+      nodeMap.set(key, rec);
+    }
+    rec.st = { key, name, img, ws, p };
+    const { a, im, tip, dot, badge } = rec;
+    a.classList.toggle('run', ws.length > 0);
+    a.classList.toggle('away', !!away);
+    a.classList.toggle('multi', ws.length > 1);
+    a.classList.toggle('fg', isFg);
+    if (rec.iconKey !== iconKey && iconKey) {
+      rec.iconKey = iconKey;
+      const fallbacks = chain.slice(1);
+      im.src = iconUrl(iconKey, 64);
+      im.onerror = () => { const n = fallbacks.shift(); if (n) im.src = iconUrl(n, 64); else im.onerror = null; };
+    }
+    if (tip.textContent !== tipTxt) tip.textContent = tipTxt;
+    if (ws.length && !dot.parentNode) a.append(dot);
+    else if (!ws.length && dot.parentNode) dot.remove();
+    if (isFg) markSeen(seenKeys(ws, p, name));
+    const n = unread(ws, p, name);
+    const ping = !n && ws.some((w) => flash.has(w.hwnd));
+    if (n || ping) {
+      const btxt = n ? (n > 99 ? '99+' : String(n)) : '';
+      if (badge.textContent !== btxt) badge.textContent = btxt;
+      badge.classList.toggle('ping', ping);
+      if (!badge.parentNode) a.append(badge);
+    } else if (badge.parentNode) {
+      badge.remove();
+    }
+    return a;
+  };
+
+  const render = () => {
+    if (drag?.moved) return; // the strip is being rearranged; redraw on drop
+    const used = new Set();
+    const flash = new Set(wins.flash || []);
+    const desired = [startEl];
+    const desiredKeys = [];
+    const seenKeysSet = new Set();
     for (const p of cfg.pinned) {
       const ws = wins.list.filter((w) => matches(w, p));
       ws.forEach((w) => used.add(w.hwnd));
-      item('p:' + p.id, p.name, p.id, ws, p);
+      const k = 'p:' + p.id;
+      seenKeysSet.add(k);
+      desiredKeys.push(k);
+      desired.push(ensureNode(k, p.name, p.id, ws, p, flash));
     }
     const groups = new Map();
     for (const w of wins.list) {
@@ -240,42 +288,75 @@ export function mountApps(el) {
     const fresh = [...groups.keys()].filter((k) => !cfg.runOrder.includes(k));
     if (fresh.length) { cfg.runOrder = [...cfg.runOrder, ...fresh].slice(-80); save(); }
     const keys = [...groups.keys()].sort((a, b) => order(a) - order(b));
-    if (groups.size && cfg.pinned.length) el.append(h('div', { class: 'sep' }));
-    for (const k of keys) { const ws = groups.get(k); ws.sort((a, b) => a.hwnd - b.hwnd); item('r:' + k, niceName(ws[0]), winIcon(ws[0]), ws, null); }
-    bus.emit('apps-rendered');
+    if (groups.size && cfg.pinned.length) desired.push(sepEl);
+    for (const k of keys) {
+      const ws = groups.get(k);
+      ws.sort((a, b) => a.hwnd - b.hwnd);
+      const rk = 'r:' + k;
+      seenKeysSet.add(rk);
+      desiredKeys.push(rk);
+      desired.push(ensureNode(rk, niceName(ws[0]), winIcon(ws[0]), ws, null, flash));
+    }
+    for (const [k, rec] of nodeMap) {
+      if (!seenKeysSet.has(k)) { rec.a.remove(); nodeMap.delete(k); }
+    }
+    const orderKey = desiredKeys.join('|') + (groups.size && cfg.pinned.length ? '|sep' : '');
+    if (orderKey !== lastOrderKey || el.children.length !== desired.length) {
+      lastOrderKey = orderKey;
+      el.replaceChildren(...desired);
+      bus.emit('apps-rendered');
+    }
   };
 
   // ---------- drag to rearrange (pinned and running), drop a running app among pins to pin it ----------
   const slots = () => [...el.querySelectorAll('.app:not([data-app="start"])')];
+  let dragRaf = 0, dragX = 0;
+  const applyDrag = () => {
+    dragRaf = 0;
+    if (!drag?.moved) return;
+    const dx = dragX - drag.x0;
+    drag.el.style.left = dx / drag.zoom + 'px';
+    const list = drag.list, mids = drag.mids;
+    let at = list.length;
+    for (let i = 0; i < mids.length; i++) { if (dragX < mids[i]) { at = i; break; } }
+    if (at !== drag.at) {
+      list.forEach((s, i) => s.classList.toggle('ins', i === at));
+      el.classList.toggle('ins-end', at === list.length);
+      drag.at = at;
+    }
+    drag.intoPins = drag.sepMid != null && dragX < drag.sepMid;
+  };
   const onMove = (e) => {
     if (!drag) return;
-    const dx = e.clientX - drag.x0;
+    dragX = e.clientX;
     if (!drag.moved) {
-      if (Math.abs(dx) < 6) return;
+      if (Math.abs(dragX - drag.x0) < 6) return;
       drag.moved = true;
+      drag.zoom = parseFloat(getComputedStyle(el).zoom) || 1;
+      drag.list = slots().filter((s) => s !== drag.el);
+      drag.mids = drag.list.map((s) => { const r = s.getBoundingClientRect(); return r.left + r.width / 2; });
+      const sr = el.querySelector('.sep')?.getBoundingClientRect();
+      drag.sepMid = sr ? sr.left + sr.width / 2 : null;
+      drag.at = -1;
       document.body.classList.add('appdrag');
       drag.el.classList.add('lift');
       blip();
     }
-    drag.el.style.left = dx / (parseFloat(getComputedStyle(el).zoom) || 1) + 'px';
-    const list = slots().filter((s) => s !== drag.el);
-    let at = list.length;
-    for (let i = 0; i < list.length; i++) { const r = list[i].getBoundingClientRect(); if (e.clientX < r.left + r.width / 2) { at = i; break; } }
-    list.forEach((s, i) => s.classList.toggle('ins', i === at));
-    el.classList.toggle('ins-end', at === list.length);
-    const sep = el.querySelector('.sep')?.getBoundingClientRect();
-    drag.intoPins = !!sep && e.clientX < sep.left + sep.width / 2;
-    drag.at = at; drag.list = list;
+    if (!dragRaf) dragRaf = requestAnimationFrame(applyDrag);
   };
   const onUp = () => {
+    if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; }
     const d = drag;
     drag = null;
     if (!d?.moved) return;
     swallow = true; setTimeout(() => (swallow = false), 0);
     document.body.classList.remove('appdrag');
     el.classList.remove('ins-end');
+    d.el.classList.remove('lift');
+    d.el.style.left = '';
+    d.list.forEach((s) => s.classList.remove('ins'));
     const keys = d.list.map((s) => s.dataset.app);
-    keys.splice(d.at, 0, d.key);
+    keys.splice(d.at < 0 ? keys.length : d.at, 0, d.key);
     if (d.key.startsWith('r:') && d.intoPins) {
       // running app dropped left of the separator: pin it right there
       const w = d.ws[0];
@@ -336,10 +417,18 @@ export function magnifier(dockEl) {
   };
   new ResizeObserver(() => (geo = null)).observe(dockEl);
   const sc = [], g = [];
+  const resetScale = () => {
+    for (let i = 0; i < list.length; i++) {
+      if (out[i]?.[0]) list[i].style.scale = out[i][0] = '';
+      if (out[i]?.[1]) list[i].style.translate = out[i][1] = '';
+      cur[i] = 1;
+    }
+  };
   const step = () => {
     raf = 0;
     const n = list.length;
-    if (!n || !cfg.magnify) return;
+    if (!n) return;
+    if (!cfg.magnify) { resetScale(); return; }
     if (document.body.classList.contains('appdrag')) mx = null;
     const k = Math.min(1, (SPEED[cfg.magSpeed] || 0.22) * 2.2);
     const grow = Math.min(50, Math.max(10, +cfg.magLevel || 50)) / 100;
@@ -375,7 +464,7 @@ export function magnifier(dockEl) {
   };
   dockEl.addEventListener('mouseenter', measure);
   dockEl.addEventListener('mousemove', (e) => {
-    if (!geo) readGeo();
+    if (!geo) { measure(); }
     // the rim light moves on the compositor (transform), nothing is repainted
     if (halo) halo.style.transform = `translate3d(${((e.clientX - geo.dl) / geo.zoom - 260).toFixed(1)}px,0,0)`;
     if (geo.sr < geo.sl) return;
@@ -390,4 +479,5 @@ export function magnifier(dockEl) {
     if (!raf) raf = requestAnimationFrame(step);
   });
   bus.on('apps-rendered', () => { cur = []; measure(); if (mx != null && !raf) raf = requestAnimationFrame(step); });
+  bus.on('cfg:magnify', (on) => { if (!on) resetScale(); });
 }

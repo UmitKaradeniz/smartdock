@@ -55,7 +55,8 @@ function revealDock() {
 // ---------- appearance ----------
 function applyLook() {
   const b = document.body;
-  b.className = `t-${cfg.theme} s-${cfg.size}${cfg.position === 'top' ? ' top' : ''}${cfg.bar ? ' m-bar' : ''}${cfg.settingsButton === false ? ' no-cfgbtn' : ''}${b.classList.contains('edit') ? ' edit' : ''}`;
+  const keep = ['edit', 'dock-hidden', 'appdrag'].filter((c) => b.classList.contains(c)).join(' ');
+  b.className = `t-${cfg.theme} s-${cfg.size}${cfg.position === 'top' ? ' top' : ''}${cfg.bar ? ' m-bar' : ''}${cfg.settingsButton === false ? ' no-cfgbtn' : ''}${keep ? ' ' + keep : ''}`;
   const r = document.documentElement.style;
   mounted.forEach((m) => (m.el.style.minWidth = ''));
   r.setProperty('--accent', cfg.accent);
@@ -65,6 +66,7 @@ function applyLook() {
   if (k === 1) for (const v of ['--dock-h', '--tile-h', '--icon']) b.style.removeProperty(v);
   else base.forEach((px, i) => b.style.setProperty(['--dock-h', '--tile-h', '--icon'][i], Math.round(px * k) + 'px'));
   r.setProperty('--radius', Math.round((dh / 2) * (cfg.radius / 100)) + 'px');
+  placePeek();
   requestAnimationFrame(() => { updateGlass(dock); relayout(); });
 }
 
@@ -118,6 +120,8 @@ async function relayout(patch) {
     lastAh = '';
     updateGlass(dock);
     repositionPanel();
+  } else {
+    await geoBusy;
   }
   setHit();
   evalHide();
@@ -126,7 +130,6 @@ async function relayout(patch) {
 // rest of the transparent window passes clicks through to the windows below.
 let hitKey = '', lastAh = '', geo = null; // geo: dock + apps-strip edges from the last layout, for pointer checks
 function hitRects(rest = false) {
-  placePeek();
   const box = (r, l, t, rr, b) => [Math.floor(r.left - l), Math.floor(r.top - t), Math.ceil(r.right + rr), Math.ceil(r.bottom + b)];
   const up = cfg.position !== 'top';
   // while slid away the dock's box is off-screen: keep using where it rests
@@ -259,8 +262,9 @@ function buildDock() {
     const up = (ev) => {
       removeEventListener('mouseup', up);
       const dy = ev.screenY - y0;
-      if (cfg.position === 'bottom' && ev.screenY < screen.height / 2 && dy < -80) set('position', 'top');
-      else if (cfg.position === 'top' && ev.screenY > screen.height / 2 && dy > 80) set('position', 'bottom');
+      const midY = (screen.availTop || 0) + screen.height / 2;
+      if (cfg.position === 'bottom' && ev.screenY < midY && dy < -80) set('position', 'top');
+      else if (cfg.position === 'top' && ev.screenY > midY && dy > 80) set('position', 'bottom');
     };
     addEventListener('mouseup', up);
   });
@@ -338,7 +342,7 @@ function openTune(tile) {
 function renderItems() {
   const want = cfg.items.filter((id) => widgets[id]);
   for (const [id, m] of mounted) {
-    if (!want.includes(id)) { try { m.dispose?.(); } catch {} m.el.remove(); mounted.delete(id); }
+    if (!want.includes(id)) { tileRO.unobserve(m.el); try { m.dispose?.(); } catch {} m.el.remove(); mounted.delete(id); }
   }
   want.forEach((id) => {
     let m = mounted.get(id);
@@ -431,7 +435,7 @@ async function boot() {
   // it here re-registered the reservation on every step of a slider
   for (const k of ['theme', 'accent', 'size', 'hScale', 'radius', 'position', 'monitor', 'bar', 'liveGlass', 'settingsButton', 'magnify']) bus.on('cfg:' + k, applyLook);
   listen('wins', () => { if (cfg.liveGlass) refreshBackdrop(dock); });
-  for (const k of ['reserve', 'autoHide', 'peek']) bus.on('cfg:' + k, () => relayout());
+  for (const k of ['reserve', 'autoHide', 'peek']) bus.on('cfg:' + k, () => { placePeek(); relayout(); });
   listen('cover', (v) => { covered = v; evalHide(); });
   lastAh = ''; setHit(); // ask again now that someone listens: the first report came before boot
   bus.on('cfg:hideTaskbar', async (v) => {
@@ -439,9 +443,9 @@ async function boot() {
     // the dock moves next to a visible taskbar, once Explorer has brought it back
     setTimeout(() => { geoKey = ''; relayout(); }, 400);
   });
-  for (const k of ['clock24', 'seconds']) bus.on('cfg:' + k, renderAgain);
+  for (const k of ['clock24', 'seconds']) bus.on('cfg:' + k, () => bus.emit('clock-cfg'));
   bus.on('toast', showToast);
-  bus.on('alarm', (text) => { const s = cfg.sounds; cfg.sounds = true; blip('ok'); setTimeout(() => blip('ok'), 180); cfg.sounds = s; toast(text); });
+  bus.on('alarm', (text) => { blip('ok', true); setTimeout(() => blip('ok', true), 180); toast(text); });
   listen('hotkey', () => bus.emit('hotkey'));
   bus.on('cfg:hotkey', applyHotkey);
   await applyHotkey();
@@ -459,7 +463,7 @@ async function boot() {
 // live capture only for the styles that show it: it also hides the dock from screen recordings
 const applyLiveGlass = () => invoke('set_live_glass', { on: !!cfg.liveGlass && cfg.theme !== 'black' && cfg.theme !== 'white' });
 function renderAgain() {
-  for (const [, m] of mounted) { try { m.dispose?.(); } catch {} m.el.remove(); }
+  for (const [, m] of mounted) { tileRO.unobserve(m.el); try { m.dispose?.(); } catch {} m.el.remove(); }
   mounted.clear();
   renderItems();
 }

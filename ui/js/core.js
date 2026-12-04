@@ -83,7 +83,12 @@ export async function loadConfig() {
       loaded = true;
     } catch (e) { console.warn('config', e); await new Promise((r) => setTimeout(r, 300)); }
   }
-  for (const k in DEFAULTS) if (cfg[k] === undefined) cfg[k] = structuredClone(DEFAULTS[k]);
+  for (const k in DEFAULTS) {
+    if (cfg[k] === undefined) cfg[k] = structuredClone(DEFAULTS[k]);
+    else if (DEFAULTS[k] && typeof DEFAULTS[k] === 'object' && !Array.isArray(DEFAULTS[k]) && typeof cfg[k] === 'object') {
+      cfg[k] = { ...DEFAULTS[k], ...cfg[k] };
+    }
+  }
 }
 function writeNow() {
   clearTimeout(saveT);
@@ -132,15 +137,20 @@ export function defineService(name, fetcher, every) {
 async function runService(s) {
   if (s.busy) return;
   s.busy = true;
+  let val, err;
   try {
-    s.last = await s.fetcher(s.last);
+    val = await s.fetcher(s.last);
+    s.last = val;
     s.err = undefined;
-    s.subs.forEach((fn) => fn(s.last));
   } catch (e) {
+    err = e;
     s.err = e;
-    s.subs.forEach((fn) => fn(s.last, e));
+  } finally {
+    s.busy = false;
   }
-  s.busy = false;
+  s.subs.forEach((fn) => {
+    try { err ? fn(s.last, err) : fn(s.last); } catch (e) { console.error(e); }
+  });
 }
 export function use(name, fn) {
   const s = services.get(name);
@@ -165,7 +175,7 @@ export function refresh(name) {
 export function push(name, val) {
   const s = services.get(name);
   s.last = val;
-  s.subs.forEach((fn) => fn(val));
+  s.subs.forEach((fn) => { try { fn(val); } catch (e) { console.error(e); } });
 }
 export function peek(name) {
   return services.get(name)?.last;
@@ -176,7 +186,7 @@ const tickers = new Set();
 let tickT = 0;
 function tick() {
   const d = new Date();
-  tickers.forEach((fn) => fn(d));
+  tickers.forEach((fn) => { try { fn(d); } catch (e) { console.error(e); } });
   tickT = setTimeout(tick, 1000 - d.getMilliseconds() + 2);
 }
 export function onTick(fn) {
@@ -236,10 +246,12 @@ export const ymd = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d
 
 // ---------- feedback: tiny synthesized tick (optional) ----------
 let ac;
-export function blip(kind = 'tap') {
-  if (!cfg.sounds) return;
+bus.on('cfg:sounds', (on) => { if (!on && ac && ac.state === 'running') ac.suspend().catch(() => {}); });
+export function blip(kind = 'tap', force = false) {
+  if (!cfg.sounds && !force) return;
   try {
     ac ||= new AudioContext();
+    if (ac.state === 'suspended') ac.resume().catch(() => {});
     const o = ac.createOscillator(), g = ac.createGain();
     o.type = 'sine';
     o.frequency.value = kind === 'ok' ? 880 : kind === 'err' ? 220 : 520;

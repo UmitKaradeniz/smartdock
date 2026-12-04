@@ -27,8 +27,11 @@ pub struct Item {
 
 static ICONS: Mutex<Vec<(String, Ico)>> = Mutex::new(Vec::new());
 
-fn ico(i: &SystrayIcon) -> Option<Ico> {
-    let png = i.to_image_format(image::ImageFormat::Png).unwrap_or_default();
+fn ico(i: &SystrayIcon, cached_png: Option<Vec<u8>>) -> Option<Ico> {
+    let png = match cached_png {
+        Some(p) if !p.is_empty() => p,
+        _ => i.to_image_format(image::ImageFormat::Png).unwrap_or_default(),
+    };
     Some(Ico {
         hwnd: i.window_handle?,
         uid: i.uid?,
@@ -46,11 +49,23 @@ pub fn start(changed: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let Ok(mut st) = Systray::new() else { return };
         while let Some(ev) = st.events_blocking() {
-            let mut v = ICONS.lock().unwrap();
             match ev {
                 SystrayEvent::IconAdd(i) | SystrayEvent::IconUpdate(i) => {
                     let id = i.stable_id.to_string();
-                    match ico(&i) {
+                    let new_hash = i.icon_image_hash.as_deref().unwrap_or("");
+                    let cached_png = {
+                        let v = ICONS.lock().unwrap_or_else(|e| e.into_inner());
+                        v.iter().find(|(k, _)| *k == id).and_then(|(_, old)| {
+                            if !new_hash.is_empty() && old.hash == new_hash {
+                                Some(old.png.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    let built = ico(&i, cached_png);
+                    let mut v = ICONS.lock().unwrap_or_else(|e| e.into_inner());
+                    match built {
                         Some(x) => match v.iter_mut().find(|(k, _)| *k == id) {
                             Some(slot) => slot.1 = x,
                             None => v.push((id, x)),
@@ -60,10 +75,9 @@ pub fn start(changed: impl Fn() + Send + 'static) {
                 }
                 SystrayEvent::IconRemove(id) => {
                     let id = id.to_string();
-                    v.retain(|(k, _)| *k != id);
+                    ICONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| *k != id);
                 }
             }
-            drop(v);
             changed();
         }
     });

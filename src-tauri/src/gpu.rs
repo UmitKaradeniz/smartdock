@@ -47,25 +47,22 @@ fn adapter() -> Option<(String, u64, u64, String)> {
     g.clone()
 }
 
-/// Name of a process we may not open (dwm, system services), from a process snapshot.
-fn proc_name(pid: u32) -> String {
+/// Names of processes we may not open (dwm, system services), from a single snapshot.
+fn proc_names() -> HashMap<u32, String> {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut map = HashMap::new();
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return format!("PID {pid}") };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return map };
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut name = format!("PID {pid}");
         let mut ok = Process32FirstW(snap, &mut e).is_ok();
         while ok {
-            if e.th32ProcessID == pid {
-                let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-                name = String::from_utf16_lossy(&e.szExeFile[..n]);
-                break;
-            }
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            map.insert(e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..n]));
             ok = Process32NextW(snap, &mut e).is_ok();
         }
         let _ = windows::Win32::Foundation::CloseHandle(snap);
-        name
     }
+    map
 }
 
 unsafe fn items(c: isize) -> Vec<(String, f64)> {
@@ -146,12 +143,22 @@ pub fn stats() -> Value {
         let load = by_type.values().cloned().fold(0.0, f64::max).min(100.0);
         let mut top: Vec<(u32, f64)> = by_pid.into_iter().map(|(p, m)| (p, m.values().cloned().fold(0.0, f64::max))).filter(|x| x.1 >= 0.5).collect();
         top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut snap_names: Option<HashMap<u32, String>> = None;
         let procs: Vec<Value> = top
             .into_iter()
             .take(5)
             .map(|(pid, v)| {
                 let exe = crate::wins::exe_of_pid(pid);
-                let n = std::path::Path::new(&exe).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| proc_name(pid));
+                let n = std::path::Path::new(&exe)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| {
+                        snap_names
+                            .get_or_insert_with(proc_names)
+                            .get(&pid)
+                            .cloned()
+                            .unwrap_or_else(|| format!("PID {pid}"))
+                    });
                 json!({"name": n, "exe": exe, "gpu": (v.min(100.0) * 10.0).round() / 10.0})
             })
             .collect();

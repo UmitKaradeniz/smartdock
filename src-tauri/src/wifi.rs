@@ -27,7 +27,13 @@ fn open() -> Option<(Client, GUID)> {
             return None;
         }
         let l = &*list;
-        let g = (l.dwNumberOfItems > 0).then(|| l.InterfaceInfo[0].InterfaceGuid);
+        let ifaces = std::slice::from_raw_parts(l.InterfaceInfo.as_ptr(), l.dwNumberOfItems as usize);
+        let g = ifaces
+            .iter()
+            .find(|i| i.isState == wlan_interface_state_connected)
+            .or_else(|| ifaces.iter().find(|i| i.isState != wlan_interface_state_not_ready))
+            .or_else(|| ifaces.first())
+            .map(|i| i.InterfaceGuid);
         WlanFreeMemory(list as *const _);
         Some((c, g?))
     }
@@ -39,6 +45,7 @@ fn wstr(a: &[u16]) -> String {
 
 struct Net {
     ssid: String,
+    ssid_bytes: Vec<u8>,
     profile: String,
     signal: u32,
     secure: bool,
@@ -59,12 +66,14 @@ fn networks_raw(c: &Client, g: &GUID) -> Result<Vec<Net>, u32> {
         let l = &*list;
         for n in std::slice::from_raw_parts(l.Network.as_ptr(), l.dwNumberOfItems as usize) {
             let s = &n.dot11Ssid;
-            let ssid = String::from_utf8_lossy(&s.ucSSID[..(s.uSSIDLength as usize).min(32)]).into_owned();
+            let raw = &s.ucSSID[..(s.uSSIDLength as usize).min(32)];
+            let ssid = String::from_utf8_lossy(raw).into_owned();
             if ssid.is_empty() || n.dot11BssType != dot11_BSS_type_infrastructure {
                 continue;
             }
             let net = Net {
                 ssid: ssid.clone(),
+                ssid_bytes: raw.to_vec(),
                 profile: if n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE != 0 { wstr(&n.strProfileName) } else { String::new() },
                 signal: n.wlanSignalQuality,
                 secure: n.bSecurityEnabled.as_bool(),
@@ -128,7 +137,7 @@ fn profile_xml(n: &Net, key: &str) -> Option<String> {
         9 => ("WPA3SAE", "AES"),
         _ => return None,
     };
-    let hex: String = n.ssid.bytes().map(|b| format!("{b:02X}")).collect();
+    let hex: String = n.ssid_bytes.iter().map(|b| format!("{b:02X}")).collect();
     let shared = if auth == "open" {
         String::new()
     } else {

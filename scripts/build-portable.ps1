@@ -7,7 +7,8 @@ Set-Location $root
 
 # Rust writes absolute source paths (panic locations) into the binary; map them to neutral ones.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-$env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$env:USERPROFILE=/home --remap-path-prefix=$root=/src"
+$remap = "--remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$env:USERPROFILE=/home --remap-path-prefix=$root=/src"
+$env:RUSTFLAGS = if ($env:RUSTFLAGS) { "$env:RUSTFLAGS $remap" } else { $remap }
 
 npx tauri build
 if ($LASTEXITCODE -ne 0) { throw 'tauri build failed' }
@@ -22,10 +23,10 @@ if (-not $setup) { throw 'installer not found' }
 $needles = @($env:USERNAME, (Split-Path -Leaf $env:USERPROFILE), $env:USERPROFILE, $env:COMPUTERNAME, $root) |
   Where-Object { $_ -and $_.Length -ge 4 } | Select-Object -Unique
 $bytes = [IO.File]::ReadAllBytes($exe)
-$ascii = [Text.Encoding]::ASCII.GetString($bytes)
+$utf8 = [Text.Encoding]::UTF8.GetString($bytes)
 $utf16 = [Text.Encoding]::Unicode.GetString($bytes)
 $hits = foreach ($n in $needles) {
-  if ($ascii.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $utf16.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $n }
+  if ($utf8.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $utf16.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $n }
 }
 if ($hits) { throw "Personal information found in the binary: $($hits -join ', ')" }
 
